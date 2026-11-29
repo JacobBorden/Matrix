@@ -167,6 +167,55 @@ void check_bitmap_24bit_file(const char* path)
           "matrix conversion rejects the packed 24-bit buffer returned by open");
 }
 
+void check_bitmap_aligned_24bit_file(const char* path)
+{
+    const std::vector<std::uint8_t> packed{
+        1, 23, 45, 89, 101, 123, 13, 29, 53, 7, 19, 37,
+        167, 189, 201, 245, 254, 0, 71, 97, 113, 47, 61, 79,
+    };
+    Bitmap::File source;
+    source.bitmapInfoHeader.biSize = 40;
+    source.bitmapInfoHeader.biWidth = 4;
+    source.bitmapInfoHeader.biHeight = -2;
+    source.bitmapInfoHeader.biPlanes = 1;
+    source.bitmapInfoHeader.biBitCount = 24;
+    source.bitmapData = packed;
+    source.SetValid();
+    check(source.SaveAs(path), "save aligned top-down 24-bit file from packed rows");
+
+    std::vector<std::uint8_t> golden{
+        // File header: 78 bytes in total, pixel data at offset 54.
+        0x42, 0x4D, 78, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0,
+        // Info header: width 4, height -2, 24 bpp, 24 stored image bytes.
+        40, 0, 0, 0, 4, 0, 0, 0, 254, 255, 255, 255, 1, 0, 24, 0,
+        0, 0, 0, 0, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    };
+    golden.insert(golden.end(), packed.begin(), packed.end());
+    {
+        std::ifstream file(path, std::ios::binary);
+        const std::vector<std::uint8_t> actual(std::istreambuf_iterator<char>{file},
+                                               std::istreambuf_iterator<char>{});
+        check(file.is_open() && actual == golden,
+              "aligned 24-bit header and unpadded payload match golden bytes");
+    }
+
+    Bitmap::File reopened;
+    const bool opened = reopened.Open(path);
+    const auto& info = reopened.bitmapInfoHeader;
+    check(opened && reopened.IsValid() && info.biWidth == 4 && info.biHeight == -2
+              && info.biBitCount == 24 && info.biCompression == 0 && info.biSizeImage == 24,
+          "open retains the aligned 24-bit shape, signed height and image size");
+    check(opened && reopened.bitmapData == packed, "open preserves exact aligned 24-bit BGR payload");
+
+    const Pixel expected[][4]{
+        {{1, 23, 45, 255}, {89, 101, 123, 255}, {13, 29, 53, 255}, {7, 19, 37, 255}},
+        {{167, 189, 201, 255}, {245, 254, 0, 255}, {71, 97, 113, 255}, {47, 61, 79, 255}},
+    };
+    check(opened && matches(CreateMatrixFromBitmap(reopened), expected),
+          "aligned 24-bit import preserves row order and synthesizes opaque alpha");
+}
+
 void check_bitmap_32bit_file(const char* path)
 {
     constexpr Pixel e{13, 29, 53, 0};
@@ -230,8 +279,8 @@ void check_copy(Image& copy, Image& source)
 
 int main(int argc, char* argv[])
 {
-    if (argc != 3) {
-        std::cerr << "Expected paths for the 24-bit and 32-bit BMP fixtures\n";
+    if (argc != 4) {
+        std::cerr << "Expected paths for the padded 24-bit, 32-bit and aligned 24-bit BMP fixtures\n";
         return 2;
     }
 
@@ -297,6 +346,7 @@ int main(int argc, char* argv[])
     check_bitmap_conversion();
     check_bitmap_24bit_file(argv[1]);
     check_bitmap_32bit_file(argv[2]);
+    check_bitmap_aligned_24bit_file(argv[3]);
 
     std::cout << "RESULT passed=" << passed << " failed=" << failed << '\n';
     return failed != 0;

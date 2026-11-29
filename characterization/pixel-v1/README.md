@@ -11,7 +11,7 @@ zero initialization, mutable aliases, independent const reads, checked bounds,
 independent row storage on copy, and row storage transfer on move. It also
 checks that a moved-from matrix can be reused, that growing or shrinking
 preserves the overlapping pixels, and that the fill overload initializes newly
-exposed pixels. The storage checks account for 21 of the 38 checks in each
+exposed pixels. The storage checks account for 21 of the 43 checks in each
 build, including in Release with NDEBUG.
 
 The conversion fixture uses asymmetric 2×3 images and three sentinel padding
@@ -38,6 +38,13 @@ recovers all six pixels in their original matrix rows, including zero,
 intermediate and full alpha. The packed and padded row strides coincide at
 32 bits per pixel, so this successful handoff provides a control for the
 24-bit result.
+
+An aligned 24-bit control keeps the top-down orientation but uses four pixels
+per row. The packed and padded strides are both 12 bytes. The fixture verifies
+the full BMP, the reopened BGR payload and all eight imported pixels in
+physical row order with alpha 255. Together the two 24-bit cases show that the
+pinned handoff succeeds when row alignment requires no padding and rejects
+the packed buffer in the tested three-pixel layout.
 
 Other on-disk layouts, tensor export orientation, SIMD paths, Windows/MSVC,
 and an extracted Matrix package require separate validation.
