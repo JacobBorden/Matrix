@@ -41,12 +41,18 @@ intermediate and full alpha. The packed and padded row strides coincide at
 
 An aligned 24-bit control keeps the top-down orientation but uses four pixels
 per row. The packed and padded strides are both 12 bytes. The fixture verifies
-the full BMP, the reopened BGR payload and all eight imported pixels in
-physical row order with alpha 255. Together the two 24-bit cases show that the
-pinned handoff succeeds when row alignment requires no padding and rejects
-the packed buffer in the tested three-pixel layout.
+the full BMP and the exact reopened 24-byte BGR payload. A separate copy
+with four initialized tail bytes is used to verify all eight imported pixels
+in physical row order with alpha 255. The tail leaves the file layout and
+metadata intact and backs the pinned SSSE3 converter's final 16-byte load
+for a 12-byte pixel group. The three-pixel fixture still verifies that the
+converter rejects the packed payload when the disk stride includes padding.
 
-Other on-disk layouts, tensor export orientation, SIMD paths, Windows/MSVC,
+The raw aligned handoff failed under AddressSanitizer on the November 29
+push and PR workflows at `f5891e6` ([PR run](https://github.com/JacobBorden/Matrix/actions/runs/46323557703)).
+The owned conversion buffer is specific to this fixture. Direct import of
+the unextended payload still requires a bounds-safe converter and independent
+qualification. Other on-disk layouts, tensor export orientation, Windows/MSVC
 and an extracted Matrix package require separate validation.
 
 ```sh
