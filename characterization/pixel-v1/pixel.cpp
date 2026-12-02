@@ -1,4 +1,5 @@
 #include "bitmap/bitmap.h"
+#include "safe_math.hpp"
 
 #include <array>
 #include <fstream>
@@ -64,6 +65,39 @@ bool is_empty(const Image& image)
 {
     return image.empty() && image.rows() == 0 && image.cols() == 0
         && image.size() == 0 && image.capacity() == 0;
+}
+
+// File::Open removes disk padding from each 24-bit row. Decode that
+// representation explicitly, with each read confined to the packed payload.
+Image decode_opened_24bit(const Bitmap::File& file)
+{
+    const auto& info = file.bitmapInfoHeader;
+    std::uint32_t rows = 0;
+    std::uint32_t disk_size = 0;
+    if (info.biWidth <= 0 || info.biBitCount != 24 || info.biCompression != 0
+        || !BmpTool::SafeMath::getSafeAbsoluteHeight(info.biHeight, rows)
+        || !BmpTool::SafeMath::computePixelDataSize(
+            static_cast<std::uint32_t>(info.biWidth), rows, 24, disk_size)) {
+        return {};
+    }
+
+    // The checked disk size bounds the packed size as well.
+    const auto cols = static_cast<std::size_t>(info.biWidth);
+    constexpr std::size_t bytes_per_pixel = 3;
+    if (file.bitmapData.size() != rows * cols * bytes_per_pixel) {
+        return {};
+    }
+
+    Image image(rows, cols);
+    std::size_t offset = 0;
+    for (std::size_t row = 0; row < rows; ++row) {
+        for (std::size_t col = 0; col < cols; ++col) {
+            image.at(row, col) = Pixel{file.bitmapData[offset], file.bitmapData[offset + 1],
+                                       file.bitmapData[offset + 2], 255};
+            offset += bytes_per_pixel;
+        }
+    }
+    return image;
 }
 
 auto row_storage(Image& image)
@@ -165,6 +199,27 @@ void check_bitmap_24bit_file(const char* path)
           "open removes row padding and retains the physical pixel order");
     check(opened && reopened.bitmapData == packed && is_empty(CreateMatrixFromBitmap(reopened)),
           "matrix conversion rejects the packed 24-bit buffer returned by open");
+
+    const Pixel expected_pixels[][3]{
+        {{1, 23, 45, 255}, {89, 101, 123, 255}, {13, 29, 53, 255}},
+        {{167, 189, 201, 255}, {245, 254, 0, 255}, {71, 97, 113, 255}},
+    };
+    check(opened && matches(decode_opened_24bit(reopened), expected_pixels)
+              && reopened.bitmapData == packed,
+          "bounded packed import preserves all six pixels and leaves the reopened bytes intact");
+
+    Bitmap::File malformed = reopened;
+    malformed.bitmapData.resize(packed.size() - 1);
+    check(is_empty(decode_opened_24bit(malformed)),
+          "bounded packed import rejects a missing final channel");
+    malformed.bitmapData = packed;
+    malformed.bitmapData.push_back(0);
+    check(is_empty(decode_opened_24bit(malformed)),
+          "bounded packed import rejects excess bytes");
+    malformed.bitmapData = packed;
+    malformed.bitmapInfoHeader.biCompression = 1;
+    check(is_empty(decode_opened_24bit(malformed)),
+          "bounded packed import rejects compressed input");
 }
 
 void check_bitmap_aligned_24bit_file(const char* path)
@@ -224,6 +279,9 @@ void check_bitmap_aligned_24bit_file(const char* path)
         imported = matches(CreateMatrixFromBitmap(std::move(staged)), expected);
     }
     check(imported, "aligned 24-bit import with a staged SIMD tail preserves pixels and alpha");
+    check(expected_header && expected_payload && matches(decode_opened_24bit(reopened), expected)
+              && reopened.bitmapData == packed,
+          "bounded packed import preserves all eight aligned pixels without a staged tail");
 }
 
 void check_bitmap_32bit_file(const char* path)

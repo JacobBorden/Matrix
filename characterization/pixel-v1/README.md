@@ -11,7 +11,7 @@ zero initialization, mutable aliases, independent const reads, checked bounds,
 independent row storage on copy, and row storage transfer on move. It also
 checks that a moved-from matrix can be reused, that growing or shrinking
 preserves the overlapping pixels, and that the fill overload initializes newly
-exposed pixels. The storage checks account for 21 of the 43 checks in each
+exposed pixels. The storage checks account for 21 of the 48 checks in each
 build, including in Release with NDEBUG.
 
 The conversion fixture uses asymmetric 2×3 images and three sentinel padding
@@ -50,9 +50,15 @@ converter rejects the packed payload when the disk stride includes padding.
 
 The raw aligned handoff failed under AddressSanitizer on the November 29
 push and PR workflows at `f5891e6` ([PR run](https://github.com/JacobBorden/Matrix/actions/runs/46323557703)).
-The owned conversion buffer is specific to this fixture. Direct import of
-the unextended payload still requires a bounds-safe converter and independent
-qualification. Other on-disk layouts, tensor export orientation, Windows/MSVC
+The fixture also tests a bounded decoder for the packed representation
+returned by `Bitmap::File::Open`. It reads exactly three bytes per pixel,
+preserves physical row order, and sets alpha to 255. Both reopened 24-bit
+layouts match every golden pixel without modifying the input or staging a
+SIMD tail. Controls reject short, oversized and compressed input. The
+decoder takes the packed layout as an explicit input contract. The legacy
+in-memory converter and its padded-input checks remain in the fixture.
+This is a compatibility candidate for review in the characterization
+executable. Other on-disk layouts, tensor export orientation, Windows/MSVC
 and an extracted Matrix package require separate validation.
 
 ```sh
