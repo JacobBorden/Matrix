@@ -67,9 +67,11 @@ bool is_empty(const Image& image)
         && image.size() == 0 && image.capacity() == 0;
 }
 
-// File::Open removes disk padding from each 24-bit row. Decode that
-// representation explicitly, with each read confined to the packed payload.
-Image decode_opened_24bit(const Bitmap::File& file)
+enum class Rows24 { packed, bmp_padded };
+
+// The caller selects the row layout at the handoff. File::Open strips disk
+// padding, while the legacy in-memory converter expects BMP-aligned rows.
+Image decode_24bit(const Bitmap::File& file, Rows24 layout)
 {
     const auto& info = file.bitmapInfoHeader;
     std::uint32_t rows = 0;
@@ -84,13 +86,14 @@ Image decode_opened_24bit(const Bitmap::File& file)
     // The checked disk size bounds the packed size as well.
     const auto cols = static_cast<std::size_t>(info.biWidth);
     constexpr std::size_t bytes_per_pixel = 3;
-    if (file.bitmapData.size() != rows * cols * bytes_per_pixel) {
+    const auto stride = layout == Rows24::packed ? cols * bytes_per_pixel : disk_size / rows;
+    if (file.bitmapData.size() != rows * stride) {
         return {};
     }
 
     Image image(rows, cols);
-    std::size_t offset = 0;
     for (std::size_t row = 0; row < rows; ++row) {
+        auto offset = row * stride;
         for (std::size_t col = 0; col < cols; ++col) {
             image.at(row, col) = Pixel{file.bitmapData[offset], file.bitmapData[offset + 1],
                                        file.bitmapData[offset + 2], 255};
@@ -122,15 +125,25 @@ void check_bitmap_conversion()
                         167, 189, 201, 245, 254, 0, 71, 97, 113, 243, 244, 245};
     check(matches(CreateMatrixFromBitmap(input), first_row),
           "24-bit top-down input retains stored rows and skips padding");
+    const auto padded = input.bitmapData;
+    check(matches(decode_24bit(input, Rows24::bmp_padded), first_row)
+              && input.bitmapData == padded,
+          "bounded padded import skips sentinel bytes and preserves top-down row order");
+    check(is_empty(decode_24bit(input, Rows24::packed)),
+          "packed import rejects a padded payload when row strides differ");
 
     input.bitmapInfoHeader.biHeight = 2;
     input.bitmapData = {167, 189, 201, 245, 254, 0, 71, 97, 113, 243, 244, 245,
                         1, 23, 45, 89, 101, 123, 13, 29, 53, 240, 241, 242};
     check(matches(CreateMatrixFromBitmap(input), last_row),
           "24-bit bottom-up input retains stored rows and skips padding");
+    check(matches(decode_24bit(input, Rows24::bmp_padded), last_row),
+          "bounded padded import preserves bottom-up physical row order");
     input.bitmapData.pop_back();
     check(is_empty(CreateMatrixFromBitmap(input)),
           "24-bit input missing a byte of final row padding yields an empty matrix");
+    check(is_empty(decode_24bit(input, Rows24::bmp_padded)),
+          "bounded padded import rejects an incomplete final row");
 
     Image image(2, 3);
     const Pixel expected[][3]{{a, b, e}, {c, d, f}};
@@ -204,21 +217,23 @@ void check_bitmap_24bit_file(const char* path)
         {{1, 23, 45, 255}, {89, 101, 123, 255}, {13, 29, 53, 255}},
         {{167, 189, 201, 255}, {245, 254, 0, 255}, {71, 97, 113, 255}},
     };
-    check(opened && matches(decode_opened_24bit(reopened), expected_pixels)
+    check(opened && matches(decode_24bit(reopened, Rows24::packed), expected_pixels)
               && reopened.bitmapData == packed,
           "bounded packed import preserves all six pixels and leaves the reopened bytes intact");
+    check(opened && is_empty(decode_24bit(reopened, Rows24::bmp_padded)),
+          "padded import rejects a reopened packed payload when row strides differ");
 
     Bitmap::File malformed = reopened;
     malformed.bitmapData.resize(packed.size() - 1);
-    check(is_empty(decode_opened_24bit(malformed)),
+    check(is_empty(decode_24bit(malformed, Rows24::packed)),
           "bounded packed import rejects a missing final channel");
     malformed.bitmapData = packed;
     malformed.bitmapData.push_back(0);
-    check(is_empty(decode_opened_24bit(malformed)),
+    check(is_empty(decode_24bit(malformed, Rows24::packed)),
           "bounded packed import rejects excess bytes");
     malformed.bitmapData = packed;
     malformed.bitmapInfoHeader.biCompression = 1;
-    check(is_empty(decode_opened_24bit(malformed)),
+    check(is_empty(decode_24bit(malformed, Rows24::packed)),
           "bounded packed import rejects compressed input");
 }
 
@@ -279,7 +294,7 @@ void check_bitmap_aligned_24bit_file(const char* path)
         imported = matches(CreateMatrixFromBitmap(std::move(staged)), expected);
     }
     check(imported, "aligned 24-bit import with a staged SIMD tail preserves pixels and alpha");
-    check(expected_header && expected_payload && matches(decode_opened_24bit(reopened), expected)
+    check(expected_header && expected_payload && matches(decode_24bit(reopened, Rows24::packed), expected)
               && reopened.bitmapData == packed,
           "bounded packed import preserves all eight aligned pixels without a staged tail");
 }
