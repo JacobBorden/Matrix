@@ -6,6 +6,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -139,6 +140,47 @@ void check_narrow_24bit_layouts()
     check_narrow_24bit_layout(two_cols,
         {1, 23, 45, 89, 101, 123, 167, 189, 201, 245, 254, 0},
         {1, 23, 45, 89, 101, 123, 240, 241, 167, 189, 201, 245, 254, 0, 242, 243});
+}
+
+void check_24bit_metadata()
+{
+    const Pixel expected[][3]{{{1, 23, 45, 255}, {89, 101, 123, 255}, {13, 29, 53, 255}}};
+    for (const auto layout : {Rows24::packed, Rows24::bmp_padded}) {
+        Bitmap::File input;
+        auto& info = input.bitmapInfoHeader;
+        info.biWidth = 3;
+        info.biHeight = -1;
+        info.biBitCount = 24;
+        input.bitmapData = {1, 23, 45, 89, 101, 123, 13, 29, 53};
+        if (layout == Rows24::bmp_padded) {
+            input.bitmapData.insert(input.bitmapData.end(), {240, 241, 242});
+        }
+
+        info.biSizeImage = 1;
+        check(matches(decode_24bit(input, layout), expected),
+              "24-bit import accepts an exact payload despite a stale declared disk size");
+
+        const auto rejects_metadata = [&](auto field, auto value, std::string_view label) {
+            auto malformed = input;
+            malformed.bitmapInfoHeader.*field = value;
+            check(is_empty(decode_24bit(malformed, layout)), label);
+        };
+        using Info = std::remove_reference_t<decltype(info)>;
+        rejects_metadata(&Info::biWidth, 0, "24-bit import rejects zero width");
+        rejects_metadata(&Info::biWidth, -3, "24-bit import rejects negative width");
+        rejects_metadata(&Info::biWidth, 65537, "24-bit import rejects width beyond the pinned limit");
+        rejects_metadata(&Info::biHeight, 0, "24-bit import rejects zero height");
+        rejects_metadata(&Info::biHeight, std::numeric_limits<std::int32_t>::min(),
+                         "24-bit import rejects the unrepresentable absolute height");
+        rejects_metadata(&Info::biHeight, -65537, "24-bit import rejects height beyond the pinned limit");
+        rejects_metadata(&Info::biBitCount, 32, "24-bit import rejects 32-bit metadata");
+        rejects_metadata(&Info::biCompression, 1, "24-bit import rejects compressed metadata");
+
+        input.bitmapData.pop_back();
+        info.biSizeImage = static_cast<std::uint32_t>(input.bitmapData.size());
+        check(is_empty(decode_24bit(input, layout)),
+              "24-bit import rejects a short payload even when the declared size matches it");
+    }
 }
 
 auto row_storage(Image& image)
@@ -465,6 +507,7 @@ int main(int argc, char* argv[])
     check(matches(destination, regrown), "fill resize initializes only newly exposed pixels");
 
     check_narrow_24bit_layouts();
+    check_24bit_metadata();
     check_bitmap_conversion();
     check_bitmap_24bit_file(argv[1]);
     check_bitmap_32bit_file(argv[2]);

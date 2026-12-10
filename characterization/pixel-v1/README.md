@@ -11,7 +11,7 @@ zero initialization, mutable aliases, independent const reads, checked bounds,
 independent row storage on copy, and row storage transfer on move. It also
 checks that a moved-from matrix can be reused, that growing or shrinking
 preserves the overlapping pixels, and that the fill overload initializes newly
-exposed pixels. The storage checks account for 21 of the 61 checks in each
+exposed pixels. The storage checks account for 21 of the 81 checks in each
 build, including in Release with NDEBUG.
 
 The conversion fixture uses asymmetric 2×3 images and three sentinel padding
@@ -64,6 +64,13 @@ checks exact pixels, alpha, physical row order and input preservation in both
 layouts, and rejects each payload under the opposite layout. Together the
 fixtures cover all four possible padding lengths. The legacy
 in-memory converter remains a comparison for the padded path.
+Both layouts reject zero or negative widths, zero and minimum signed heights,
+dimensions beyond Bitmap's pinned 65,536-pixel per-axis limit, non-24-bit
+depth and compression by returning an empty matrix. The decoder validates the
+actual buffer length against the selected stride and absolute height.
+`biSizeImage` may describe the disk layout or contain a stale value. It cannot
+make a short buffer valid, and a stale value does not reject an exact buffer.
+
 This is a compatibility candidate for review in the characterization
 executable. Other on-disk layouts, tensor export orientation, Windows/MSVC
 and an extracted Matrix package require separate validation.
