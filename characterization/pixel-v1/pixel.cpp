@@ -2,6 +2,7 @@
 #include "safe_math.hpp"
 
 #include <array>
+#include <cstdint>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -101,6 +102,43 @@ Image decode_24bit(const Bitmap::File& file, Rows24 layout)
         }
     }
     return image;
+}
+
+template <std::size_t Cols>
+void check_narrow_24bit_layout(const Pixel (&expected)[2][Cols],
+                               const std::vector<std::uint8_t>& packed,
+                               const std::vector<std::uint8_t>& padded)
+{
+    Bitmap::File input;
+    input.bitmapInfoHeader.biWidth = Cols;
+    input.bitmapInfoHeader.biHeight = -2;
+    input.bitmapInfoHeader.biBitCount = 24;
+
+    input.bitmapData = packed;
+    check(matches(decode_24bit(input, Rows24::packed), expected) && input.bitmapData == packed,
+          "narrow packed rows preserve pixels and input bytes");
+    check(is_empty(decode_24bit(input, Rows24::bmp_padded)),
+          "narrow packed rows are rejected as padded");
+
+    input.bitmapData = padded;
+    check(matches(decode_24bit(input, Rows24::bmp_padded), expected) && input.bitmapData == padded,
+          "narrow padded rows skip every sentinel and preserve input bytes");
+    check(is_empty(decode_24bit(input, Rows24::packed)),
+          "narrow padded rows are rejected as packed");
+}
+
+void check_narrow_24bit_layouts()
+{
+    const Pixel one_col[][1]{{{1, 23, 45, 255}}, {{167, 189, 201, 255}}};
+    check_narrow_24bit_layout(one_col,
+        {1, 23, 45, 167, 189, 201},
+        {1, 23, 45, 240, 167, 189, 201, 241});
+
+    const Pixel two_cols[][2]{{{1, 23, 45, 255}, {89, 101, 123, 255}},
+                             {{167, 189, 201, 255}, {245, 254, 0, 255}}};
+    check_narrow_24bit_layout(two_cols,
+        {1, 23, 45, 89, 101, 123, 167, 189, 201, 245, 254, 0},
+        {1, 23, 45, 89, 101, 123, 240, 241, 167, 189, 201, 245, 254, 0, 242, 243});
 }
 
 auto row_storage(Image& image)
@@ -426,6 +464,7 @@ int main(int argc, char* argv[])
     const Pixel regrown[][2]{{a, fill}, {c, fill}, {fill, fill}};
     check(matches(destination, regrown), "fill resize initializes only newly exposed pixels");
 
+    check_narrow_24bit_layouts();
     check_bitmap_conversion();
     check_bitmap_24bit_file(argv[1]);
     check_bitmap_32bit_file(argv[2]);

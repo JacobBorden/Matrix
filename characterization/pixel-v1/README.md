@@ -11,7 +11,7 @@ zero initialization, mutable aliases, independent const reads, checked bounds,
 independent row storage on copy, and row storage transfer on move. It also
 checks that a moved-from matrix can be reused, that growing or shrinking
 preserves the overlapping pixels, and that the fill overload initializes newly
-exposed pixels. The storage checks account for 21 of the 53 checks in each
+exposed pixels. The storage checks account for 21 of the 61 checks in each
 build, including in Release with NDEBUG.
 
 The conversion fixture uses asymmetric 2×3 images and three sentinel padding
@@ -58,7 +58,11 @@ SIMD tail. Controls reject short, oversized and compressed input. The
 caller selects either packed rows or BMP-aligned rows explicitly. The padded
 mode checks exact payload length, skips sentinel padding in both physical row
 orders and rejects missing final padding. The three-pixel cases verify that
-each mode rejects the other layout when the strides differ. The legacy
+each mode rejects the other layout when the strides differ. Two-row fixtures
+at widths one and two add the remaining one- and two-byte padding cases. Each
+checks exact pixels, alpha, physical row order and input preservation in both
+layouts, and rejects each payload under the opposite layout. Together the
+fixtures cover all four possible padding lengths. The legacy
 in-memory converter remains a comparison for the padded path.
 This is a compatibility candidate for review in the characterization
 executable. Other on-disk layouts, tensor export orientation, Windows/MSVC

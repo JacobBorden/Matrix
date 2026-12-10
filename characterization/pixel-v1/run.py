@@ -12,7 +12,7 @@ import subprocess
 SLICE = Path(__file__).resolve().parent
 ROOT = SLICE.parents[1]
 LEGACY = SLICE.parent / "multiplication-v1" / "legacy" / "bitmap"
-EXPECTED_CHECKS = 53
+EXPECTED_CHECKS = 61
 
 
 def run(output, results, label, command):
