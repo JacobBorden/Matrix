@@ -12,7 +12,7 @@ import subprocess
 SLICE = Path(__file__).resolve().parent
 ROOT = SLICE.parents[1]
 LEGACY = SLICE.parent / "multiplication-v1" / "legacy" / "bitmap"
-EXPECTED_CHECKS = 81
+EXPECTED_CHECKS = 88
 
 
 def run(output, results, label, command):
@@ -66,7 +66,7 @@ def main():
                    str(LEGACY / "src/bitmapfile/bitmap_file.cpp"), "-o", str(executable)]
         if run(output, results, f"bitmap-{mode}-build", command) == 0:
             fixtures = [output / f"bitmap-{mode}-{layout}.bmp"
-                        for layout in ("24bit-padded", "32bit", "24bit-aligned")]
+                        for layout in ("24bit-top-down", "24bit-bottom-up", "32bit", "24bit-aligned")]
             run(output, results, f"bitmap-{mode}-tests",
                 [str(executable), *(str(fixture) for fixture in fixtures)])
 

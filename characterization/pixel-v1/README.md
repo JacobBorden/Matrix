@@ -11,7 +11,7 @@ zero initialization, mutable aliases, independent const reads, checked bounds,
 independent row storage on copy, and row storage transfer on move. It also
 checks that a moved-from matrix can be reused, that growing or shrinking
 preserves the overlapping pixels, and that the fill overload initializes newly
-exposed pixels. The storage checks account for 21 of the 81 checks in each
+exposed pixels. The storage checks account for 21 of the 88 checks in each
 build, including in Release with NDEBUG.
 
 The conversion fixture uses asymmetric 2×3 images and three sentinel padding
@@ -23,13 +23,14 @@ is missing. Export writes a positive-height, uncompressed 32-bit header and
 exact row-ordered BGRA bytes. Reading those bytes back preserves all four
 channels, including non-opaque alpha values.
 
-The disk fixture saves a top-down 2×3, 24-bit BMP from tightly packed pixels.
-It checks the complete little-endian file against golden bytes, including the
-negative height and three zero padding bytes per row. Reopening retains the
-signed height and padded image size in the header, but strips padding from the
-pixel buffer. Passing that buffer to the pinned matrix converter yields an
-empty matrix because the converter expects the padded stride. This mismatch
-needs review when defining the file-to-matrix compatibility contract.
+The disk fixture saves both top-down and bottom-up 2×3, 24-bit BMPs for the
+same logical image. It checks the complete little-endian files against golden
+bytes, including each signed height and three zero padding bytes per row.
+Reopening retains the signed height and padded image size in the header while
+stripping row padding and preserving physical row order. The bounded packed
+import preserves that order and yields opposite matrix row orders for the two
+files. Both the pinned converter and the bounded padded import reject the
+reopened buffers because they require the padded stride.
 
 A second disk fixture exports an asymmetric 2-by-3 Pixel matrix to a 32-bit
 BMP. It checks all 78 on-disk bytes, including positive height and the exact
@@ -53,8 +54,8 @@ push and PR workflows at `f5891e6` ([PR run](https://github.com/JacobBorden/Matr
 The fixture also tests a bounded decoder for the packed representation
 returned by `Bitmap::File::Open`. It reads exactly three bytes per pixel,
 preserves physical row order, and sets alpha to 255. Both reopened 24-bit
-layouts match every golden pixel without modifying the input or staging a
-SIMD tail. Controls reject short, oversized and compressed input. The
+orientations and the aligned control match every golden pixel without modifying
+the input or staging a SIMD tail. Controls reject short, oversized and compressed input. The
 caller selects either packed rows or BMP-aligned rows explicitly. The padded
 mode checks exact payload length, skips sentinel padding in both physical row
 orders and rejects missing final padding. The three-pixel cases verify that

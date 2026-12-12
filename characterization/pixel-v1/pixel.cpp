@@ -249,32 +249,46 @@ void check_bitmap_conversion()
           "32-bit round trip preserves every channel and leaves source pixels intact");
 }
 
-void check_bitmap_24bit_file(const char* path)
+void check_bitmap_24bit_file(const char* path, bool top_down)
 {
-    // File::SaveAs consumes tightly packed pixels, even for 24-bit rows.
-    const std::vector<std::uint8_t> packed{1, 23, 45, 89, 101, 123, 13, 29, 53,
-                                          167, 189, 201, 245, 254, 0, 71, 97, 113};
+    // SaveAs takes tightly packed pixels in physical row order.
+    constexpr std::array<std::uint8_t, 9> top{1, 23, 45, 89, 101, 123, 13, 29, 53};
+    constexpr std::array<std::uint8_t, 9> bottom{167, 189, 201, 245, 254, 0, 71, 97, 113};
+    const std::array rows = top_down ? std::array{top, bottom} : std::array{bottom, top};
+    std::vector<std::uint8_t> packed;
+    for (const auto& row : rows) {
+        packed.insert(packed.end(), row.begin(), row.end());
+    }
+
+    const int height = top_down ? -2 : 2;
     Bitmap::File source;
     source.bitmapInfoHeader.biSize = 40;
     source.bitmapInfoHeader.biWidth = 3;
-    source.bitmapInfoHeader.biHeight = -2;
+    source.bitmapInfoHeader.biHeight = height;
     source.bitmapInfoHeader.biPlanes = 1;
     source.bitmapInfoHeader.biBitCount = 24;
     source.bitmapData = packed;
     source.SetValid();
-    check(source.SaveAs(path), "save top-down 24-bit file from packed rows");
+    check(source.SaveAs(path), top_down ? "save top-down 24-bit file from packed rows"
+                                        : "save bottom-up 24-bit file from packed rows");
 
-    const std::vector<std::uint8_t> expected{
+    constexpr std::array<std::uint8_t, 4> negative_height{254, 255, 255, 255};
+    constexpr std::array<std::uint8_t, 4> positive_height{2, 0, 0, 0};
+    const auto& height_bytes = top_down ? negative_height : positive_height;
+    std::vector<std::uint8_t> expected{
         // File header: 78 bytes in total, pixel data at offset 54.
         0x42, 0x4D, 78, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0,
-        // Info header: width 3, height -2, 24 bpp, 24 stored image bytes.
-        40, 0, 0, 0, 3, 0, 0, 0, 254, 255, 255, 255, 1, 0, 24, 0,
+        // Info header: width 3, signed height, 24 bpp, 24 stored image bytes.
+        40, 0, 0, 0, 3, 0, 0, 0,
+        height_bytes[0], height_bytes[1], height_bytes[2], height_bytes[3],
+        1, 0, 24, 0,
         0, 0, 0, 0, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0, 0, 0, 0, 0, 0, 0,
-        // Two physical rows, each followed by three zero padding bytes.
-        1, 23, 45, 89, 101, 123, 13, 29, 53, 0, 0, 0,
-        167, 189, 201, 245, 254, 0, 71, 97, 113, 0, 0, 0,
     };
+    for (const auto& row : rows) {
+        expected.insert(expected.end(), row.begin(), row.end());
+        expected.insert(expected.end(), 3, 0);
+    }
     std::ifstream file(path, std::ios::binary);
     const std::vector<std::uint8_t> actual(std::istreambuf_iterator<char>{file},
                                            std::istreambuf_iterator<char>{});
@@ -284,7 +298,7 @@ void check_bitmap_24bit_file(const char* path)
     Bitmap::File reopened;
     const bool opened = reopened.Open(path);
     check(opened && reopened.IsValid() && reopened.bitmapInfoHeader.biWidth == 3
-              && reopened.bitmapInfoHeader.biHeight == -2
+              && reopened.bitmapInfoHeader.biHeight == height
               && reopened.bitmapInfoHeader.biBitCount == 24
               && reopened.bitmapInfoHeader.biSizeImage == 24,
           "open retains signed height, depth and padded header size");
@@ -293,15 +307,24 @@ void check_bitmap_24bit_file(const char* path)
     check(opened && reopened.bitmapData == packed && is_empty(CreateMatrixFromBitmap(reopened)),
           "matrix conversion rejects the packed 24-bit buffer returned by open");
 
-    const Pixel expected_pixels[][3]{
+    constexpr Pixel top_down_pixels[][3]{
         {{1, 23, 45, 255}, {89, 101, 123, 255}, {13, 29, 53, 255}},
         {{167, 189, 201, 255}, {245, 254, 0, 255}, {71, 97, 113, 255}},
     };
+    constexpr Pixel bottom_up_pixels[][3]{
+        {{167, 189, 201, 255}, {245, 254, 0, 255}, {71, 97, 113, 255}},
+        {{1, 23, 45, 255}, {89, 101, 123, 255}, {13, 29, 53, 255}},
+    };
+    const auto& expected_pixels = top_down ? top_down_pixels : bottom_up_pixels;
     check(opened && matches(decode_24bit(reopened, Rows24::packed), expected_pixels)
               && reopened.bitmapData == packed,
           "bounded packed import preserves all six pixels and leaves the reopened bytes intact");
     check(opened && is_empty(decode_24bit(reopened, Rows24::bmp_padded)),
           "padded import rejects a reopened packed payload when row strides differ");
+
+    if (!top_down) {
+        return;
+    }
 
     Bitmap::File malformed = reopened;
     malformed.bitmapData.resize(packed.size() - 1);
@@ -442,8 +465,8 @@ void check_copy(Image& copy, Image& source)
 
 int main(int argc, char* argv[])
 {
-    if (argc != 4) {
-        std::cerr << "Expected paths for the padded 24-bit, 32-bit and aligned 24-bit BMP fixtures\n";
+    if (argc != 5) {
+        std::cerr << "Expected paths for top-down and bottom-up 24-bit, 32-bit, and aligned 24-bit BMP fixtures\n";
         return 2;
     }
 
@@ -509,9 +532,10 @@ int main(int argc, char* argv[])
     check_narrow_24bit_layouts();
     check_24bit_metadata();
     check_bitmap_conversion();
-    check_bitmap_24bit_file(argv[1]);
-    check_bitmap_32bit_file(argv[2]);
-    check_bitmap_aligned_24bit_file(argv[3]);
+    check_bitmap_24bit_file(argv[1], true);
+    check_bitmap_24bit_file(argv[2], false);
+    check_bitmap_32bit_file(argv[3]);
+    check_bitmap_aligned_24bit_file(argv[4]);
 
     std::cout << "RESULT passed=" << passed << " failed=" << failed << '\n';
     return failed != 0;
