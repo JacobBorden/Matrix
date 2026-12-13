@@ -11,7 +11,7 @@ zero initialization, mutable aliases, independent const reads, checked bounds,
 independent row storage on copy, and row storage transfer on move. It also
 checks that a moved-from matrix can be reused, that growing or shrinking
 preserves the overlapping pixels, and that the fill overload initializes newly
-exposed pixels. The storage checks account for 21 of the 88 checks in each
+exposed pixels. The storage checks account for 21 of the 116 checks in each
 build, including in Release with NDEBUG.
 
 The conversion fixture uses asymmetric 2×3 images and three sentinel padding
@@ -71,6 +71,26 @@ depth and compression by returning an empty matrix. The decoder validates the
 actual buffer length against the selected stride and absolute height.
 `biSizeImage` may describe the disk layout or contain a stale value. It cannot
 make a short buffer valid, and a stale value does not reject an exact buffer.
+
+### Logical pixels before tensor conversion
+
+The fixture-only `logical_24bit` adapter takes the actual byte stride and
+physical orientation. It accepts packed or BMP-aligned stride, checks the
+exact byte count, and requires top-down for negative height or bottom-up for
+positive height. Inconsistent inputs return an empty matrix. It reverses
+bottom-up rows in the decoded copy, leaving Bitmap's physical bytes intact.
+The logical result starts at the top left, with columns increasing to the
+right and rows increasing downwards. Each pixel retains byte-valued BGRA
+channels with opaque alpha.
+
+Both reopened files (9 bytes per row) and both sentinel-padded buffers (12
+bytes per row) must match one six-pixel golden. Swapping rows under an
+unchanged header must yield a valid image that fails that golden. Each case
+then passes through Bitmap's pinned in-memory 32-bit conversion, `CropImage`
+and `ResizeBilinearImage`. The crop at (1, 0) keeps the right two columns.
+The 3×3 resize checks every channel, including the four-pixel center average
+rounded to BGRA (105, 120, 72, 255). Intermediate 32-bit conversions keep
+matrix row order, so the fixture applies orientation only at input.
 
 This is a compatibility candidate for review in the characterization
 executable. Other on-disk layouts, tensor export orientation, Windows/MSVC

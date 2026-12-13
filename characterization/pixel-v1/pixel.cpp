@@ -1,6 +1,7 @@
 #include "bitmap/bitmap.h"
 #include "safe_math.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <fstream>
@@ -103,6 +104,82 @@ Image decode_24bit(const Bitmap::File& file, Rows24 layout)
         }
     }
     return image;
+}
+
+enum class Orientation { top_down, bottom_up };
+
+// Only the logical input adapter changes row order. Bitmap keeps physical rows.
+Image logical_24bit(const Bitmap::File& file, std::size_t stride, Orientation orientation)
+{
+    const auto& info = file.bitmapInfoHeader;
+    std::uint32_t padded_stride = 0;
+    if (info.biWidth <= 0 || (info.biHeight < 0) != (orientation == Orientation::top_down)
+        || !BmpTool::SafeMath::computeRowStride(info.biWidth, 24, padded_stride)) {
+        return {};
+    }
+    const auto packed_stride = static_cast<std::size_t>(info.biWidth) * 3;
+    if (stride != packed_stride && stride != padded_stride) {
+        return {};
+    }
+
+    const auto layout = stride == packed_stride ? Rows24::packed : Rows24::bmp_padded;
+    Image image = decode_24bit(file, layout);
+    if (orientation == Orientation::bottom_up) {
+        for (std::size_t row = 0; row < image.rows() / 2; ++row) {
+            for (std::size_t col = 0; col < image.cols(); ++col) {
+                std::swap(image.at(row, col), image.at(image.rows() - 1 - row, col));
+            }
+        }
+    }
+    return image;
+}
+
+void check_logical_24bit(const Bitmap::File& file, std::size_t stride, Orientation orientation)
+{
+    constexpr Pixel expected[][3]{
+        {{1, 23, 45, 255}, {89, 101, 123, 255}, {13, 29, 53, 255}},
+        {{167, 189, 201, 255}, {245, 254, 0, 255}, {71, 97, 113, 255}},
+    };
+    const auto original = file.bitmapData;
+    const auto logical = logical_24bit(file, stride, orientation);
+    check(matches(logical, expected) && file.bitmapData == original,
+          "logical input starts at the top left and preserves the physical bytes");
+
+    const auto opposite = orientation == Orientation::top_down
+        ? Orientation::bottom_up : Orientation::top_down;
+    check(is_empty(logical_24bit(file, stride, opposite)),
+          "logical input rejects orientation inconsistent with signed height");
+    check(is_empty(logical_24bit(file, stride + 1, orientation)),
+          "logical input rejects an unsupported byte stride");
+    check(is_empty(logical_24bit(file, stride == 9 ? 12 : 9, orientation)),
+          "logical input rejects a valid stride for the wrong payload");
+
+    // Swap the two physical rows without changing the header. A decoder that
+    // rejects this valid shape must not pass the reversal control either.
+    auto reversed = file;
+    auto& bytes = reversed.bitmapData;
+    std::rotate(bytes.begin(), bytes.begin() + bytes.size() / 2, bytes.end());
+    const auto flipped = logical_24bit(reversed, stride, orientation);
+    check(flipped.rows() == 2 && flipped.cols() == 3 && !matches(flipped, expected)
+              && equal(flipped.at(0, 0), expected[1][0]) && equal(flipped.at(1, 0), expected[0][0]),
+          "deliberate row reversal fails the logical pixel golden");
+
+    // The pinned 32-bit in-memory path preserves matrix row order. Normalize
+    // once before the crop, without reinterpreting intermediate BMP heights.
+    auto crop = CropImage(CreateBitmapFromMatrix(logical), 1, 0, 2, 2);
+    constexpr Pixel cropped[][2]{{expected[0][1], expected[0][2]},
+                                 {expected[1][1], expected[1][2]}};
+    check(crop.IsValid() && matches(CreateMatrixFromBitmap(crop), cropped),
+          "logical crop keeps the right two columns in top-down order");
+
+    auto resize = ResizeBilinearImage(crop, 3, 3);
+    constexpr Pixel resized[][3]{
+        {cropped[0][0], {51, 65, 88, 255}, cropped[0][1]},
+        {{167, 178, 62, 255}, {105, 120, 72, 255}, {42, 63, 83, 255}},
+        {cropped[1][0], {158, 176, 57, 255}, cropped[1][1]},
+    };
+    check(resize.IsValid() && matches(CreateMatrixFromBitmap(resize), resized),
+          "bilinear resize preserves corners and rounds every interpolated channel");
 }
 
 template <std::size_t Cols>
@@ -209,6 +286,7 @@ void check_bitmap_conversion()
     check(matches(decode_24bit(input, Rows24::bmp_padded), first_row)
               && input.bitmapData == padded,
           "bounded padded import skips sentinel bytes and preserves top-down row order");
+    check_logical_24bit(input, 12, Orientation::top_down);
     check(is_empty(decode_24bit(input, Rows24::packed)),
           "packed import rejects a padded payload when row strides differ");
 
@@ -219,6 +297,7 @@ void check_bitmap_conversion()
           "24-bit bottom-up input retains stored rows and skips padding");
     check(matches(decode_24bit(input, Rows24::bmp_padded), last_row),
           "bounded padded import preserves bottom-up physical row order");
+    check_logical_24bit(input, 12, Orientation::bottom_up);
     input.bitmapData.pop_back();
     check(is_empty(CreateMatrixFromBitmap(input)),
           "24-bit input missing a byte of final row padding yields an empty matrix");
@@ -321,6 +400,9 @@ void check_bitmap_24bit_file(const char* path, bool top_down)
           "bounded packed import preserves all six pixels and leaves the reopened bytes intact");
     check(opened && is_empty(decode_24bit(reopened, Rows24::bmp_padded)),
           "padded import rejects a reopened packed payload when row strides differ");
+    if (opened && reopened.bitmapData == packed) {
+        check_logical_24bit(reopened, 9, top_down ? Orientation::top_down : Orientation::bottom_up);
+    }
 
     if (!top_down) {
         return;
