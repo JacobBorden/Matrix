@@ -2,6 +2,8 @@
 #include LEGACY_HEADER
 #include <iostream>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 struct Fault { int marker; };
 struct Value {
@@ -27,11 +29,18 @@ int sentinel(size_t r,size_t c) { return int(17+31*r+7*c); }
 // Independent operation schedule for this specific 2x3 -> 3x5 resize.
 // Each entry is one default construction or copy assignment, with its row stage.
 struct Event { bool construction; int row; };
-std::vector<Event> schedule() {
+std::vector<Event> schedule(bool staged) {
     std::vector<Event> events;
     auto add=[&](bool construction,int row,int n) {
         for(int i=0;i<n;++i)events.push_back({construction,row});
     };
+    if (staged) {
+        // Both matrix copy constructors assign one freshly allocated row at a time.
+        for (int row = 0; row < 2; ++row) {
+            add(true, row, 3);
+            add(false, row, 3);
+        }
+    }
 #ifdef NEURO
     add(true,0,5);add(false,0,3);
     add(true,1,5);add(false,1,3);
@@ -109,11 +118,95 @@ void one(const Event& event,int ctor_count,int assign_count) {
     }
     check(Value::live==0,label+" final_destructor_balance");
 }
+// Fixture-only candidate for the strong exception guarantee. The original
+// stays untouched until both potentially throwing operations have finished.
+void staged_resize(M& matrix, size_t rows, size_t cols) {
+    static_assert(std::is_nothrow_move_assignable_v<M>);
+    M next(matrix);
+    next.resize(rows, cols);
+    matrix = std::move(next);
+}
+
+bool has_shape(M& matrix, size_t rows, size_t cols) {
+#ifdef NEURO
+    const size_t capacity = rows * cols * sizeof(Value);
+    const size_t row_capacity = cols * sizeof(Value);
+#else
+    const size_t capacity = rows;
+    const size_t row_capacity = cols;
+#endif
+    if (matrix.rows() != rows || matrix.cols() != cols ||
+        matrix.size() != rows * cols || matrix.capacity() != capacity) return false;
+    for (size_t r = 0; r < rows; ++r) {
+        if (matrix[r].size() != cols || matrix[r].capacity() != row_capacity) return false;
+    }
+    return true;
+}
+
+bool has_values(M& matrix) {
+    for (size_t r = 0; r < matrix.rows(); ++r) {
+        for (size_t c = 0; c < matrix.cols(); ++c) {
+            const int expected = r < 2 && c < 3 ? sentinel(r, c) : 0;
+            if (matrix[r][c].value != expected) return false;
+        }
+    }
+    return true;
+}
+
+void staged_case(const Event& event, int ctors, int assigns) {
+    const std::string label = std::string("staged ") +
+        (event.construction ? "constructor " : "assignment ") +
+        std::to_string(event.construction ? ctors : assigns);
+    {
+        M matrix(2, 3);
+        for (size_t r = 0; r < 2; ++r)
+            for (size_t c = 0; c < 3; ++c) matrix[r][c].value = sentinel(r, c);
+        auto* rows = &matrix[0];
+        auto* first = &matrix[0][0];
+        auto* second = &matrix[1][0];
+
+        Value::reset();
+        if (event.construction) Value::fail_constructor = ctors;
+        else Value::fail_assignment = assigns;
+        bool exact = false;
+        try {
+            staged_resize(matrix, 3, 5);
+        } catch (const Fault& e) {
+            exact = e.marker == (event.construction ? 101 : 202);
+        }
+        check(exact, label + " exact_exception");
+        check(Value::constructors == ctors && Value::assignments == assigns,
+              label + " exact_operation_counts");
+        Value::reset();
+
+        const bool intact = has_shape(matrix, 2, 3);
+        check(intact, label + " original_shape_and_capacities");
+        check(intact && &matrix[0] == rows, label + " original_row_array");
+        check(intact && &matrix[0][0] == first && &matrix[1][0] == second,
+              label + " original_element_storage");
+        check(intact && has_values(matrix), label + " original_values");
+        check(Value::live == 6, label + " temporary_cleanup");
+
+        if (intact) staged_resize(matrix, 3, 5);
+        const bool grown = intact && has_shape(matrix, 3, 5);
+        check(grown, label + " retry_shape_and_capacities");
+        check(grown && has_values(matrix), label + " retry_prefix_and_defaults");
+        check(Value::live == 15, label + " retry_live_balance");
+    }
+    check(Value::live == 0, label + " final_destructor_balance");
+}
+
 int main() {
     int ctors=0,assigns=0;
-    for(const auto& event:schedule()) {
+    for(const auto& event:schedule(false)) {
         if(event.construction)++ctors;else ++assigns;
         one(event,ctors,assigns);
+    }
+    ctors = assigns = 0;
+    for (const auto& event : schedule(true)) {
+        if (event.construction) ++ctors;
+        else ++assigns;
+        staged_case(event, ctors, assigns);
     }
     check(Value::live==0,"all_cases_destroyed");
     std::cout<<"RESULT passed="<<passed<<" failed="<<failed<<'\n';return failed?1:0;

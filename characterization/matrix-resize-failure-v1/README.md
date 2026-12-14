@@ -13,10 +13,14 @@ python3 characterization/matrix-resize-failure-v1/run.py --output /absolute/evid
 
 The runner verifies all pinned input hashes, then builds separate Neuro C++17
 and Bitmap C++20 executables in GCC Debug, Release with NDEBUG, and ASan+UBSan.
-Checks remain active in Release. Each Neuro execution requires 316 checks;
-each Bitmap execution requires 556: 2616 checks across six executions.
+Checks remain active in Release. Sanitizer findings stop the affected run.
+Each Neuro execution requires 679 checks and each Bitmap execution requires
+1095, for 5322 checks across six executions.
 Exact commands, compiler/platform, exit codes and complete logs are saved.
 
+## Direct legacy resize
+
+The original 316 Neuro and 556 Bitmap checks remain as diagnostic controls.
 A nonnumeric throwing Value starts in an asymmetric 2x3 matrix and attempts
 resize(3,5). A literal independent operation schedule identifies every selected
 default-constructor and copy-assignment site. Each case throws before mutation
@@ -41,7 +45,25 @@ storage to be destroyed. With faults disabled, resize succeeds again, restores a
 consistent 3x5 matrix, and preserves only surviving original values. Destroying
 all matrices returns the live count to zero. This diagnoses data loss and stale
 shape relationships; neither is a required shared-package compatibility behavior.
-A safe resize/error contract or adapter must be reviewed before extraction.
+
+## Proposed failure guarantee for growth
+
+The fixture's `staged_resize` copies the original, resizes the copy with the
+pinned implementation, then commits by move assignment. Both pins must support
+nonthrowing move assignment. The extra full copy costs time and storage and
+introduces twelve additional failure sites, three default constructions and
+three assignments per original row. This is a reference for review before
+extraction. It does not change the public API or prescribe a production algorithm.
+
+The staged cases inject at those twelve sites and every original resize site
+(33 Neuro cases and 49 Bitmap cases). Each case checks eleven predicates.
+The exact exception must propagate at the expected operation counts. The caller
+must retain the original matrix and row dimensions, capacities, row array,
+both element buffers and all six values. Only the original six elements may
+remain live. A fault-free retry must produce 3x5 with the original 2x3 prefix,
+nine default values and fifteen live elements. Scope exit must destroy all of
+them. Neuro reports capacity in bytes. Bitmap reports row count for the matrix
+and element count for each row. Successful growth may invalidate references.
 
 Scope is this exact growth shape and throw-before-mutation Value, with no OpenMP
 execution. It does not qualify actual Pixel, bad_alloc, shrink/equal-size/zero
