@@ -23,14 +23,15 @@ def run(label,cmd,tests=False):
     return proc.returncode
 run('compiler',['g++','--version']);run('platform',['uname','-a'])
 for owner,std,header in [('neuro','c++17','src/math/matrix.h'),('bitmap','c++20','src/matrix/matrix.h')]:
-    for mode,flags in [('debug',['-O0','-g']),('release',['-O2','-DNDEBUG']),('sanitized',['-O1','-g','-fsanitize=address,undefined','-fno-omit-frame-pointer'])]:
+    for mode,flags in [('debug',['-O0','-g']),('release',['-O2','-DNDEBUG']),('sanitized',['-O1','-g','-fsanitize=address,undefined','-fno-sanitize-recover=all','-fno-omit-frame-pointer'])]:
         exe=out/(owner+'-'+mode)
         cmd=['g++','-std='+std,'-Wall','-Wextra','-Wno-unknown-pragmas','-ffp-contract=off']+flags
         if owner=='neuro':cmd+=['-DNEURO=1']
         cmd+=['-DLEGACY_HEADER="'+str(legacy/'legacy'/owner/header)+'"',str(root/'copy_assignment_failure.cpp'),'-o',str(exe)]
         if run(owner+'-'+mode+'-build',cmd)==0:run(owner+'-'+mode+'-tests',[str(exe)],True)
-summary=dict(sources=sources,results=results,expected_groups_per_execution=197,expected_executions=6)
+expected = 197 + 12 * 11 + 5
+summary=dict(sources=sources,results=results,expected_groups_per_execution=expected,expected_executions=6)
 (out/'results.json').write_text(json.dumps(summary,indent=2)+'\n')
-bad=any(r['exit_code']!=0 or ('passed' in r and (r['passed']!=197 or r['failed']!=0)) for r in results)
+bad=any(r['exit_code']!=0 or ('passed' in r and (r['passed']!=expected or r['failed']!=0)) for r in results)
 if sum('passed' in r for r in results)!=6:bad=True
 sys.exit(1 if bad else 0)

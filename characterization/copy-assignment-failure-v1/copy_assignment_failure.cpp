@@ -1,5 +1,8 @@
 // Each executable includes exactly one immutable legacy implementation.
 #include LEGACY_HEADER
+#include <array>
+#include <type_traits>
+#include <utility>
 #include <iostream>
 #include <string>
 struct Fault { int marker; };
@@ -90,24 +93,122 @@ void one(bool construction,int slot) {
     }
     check(Value::live==0,label+" final_destructor_balance");
 }
-void self_assignment() {
+// Fixture-only strong guarantee. Keep both owners intact until the copy
+// succeeds, then transfer the completed rows without another element copy.
+M& staged_copy(M& dest, const M& source) {
+    static_assert(std::is_nothrow_move_assignable_v<M>);
+    if (&dest == &source) return dest;
+    M next(source);
+    return dest = std::move(next);
+}
+
+bool capacities(const M& m, size_t rows, size_t cols) {
+    if (m.rows() != rows || m.cols() != cols || m.size() != rows * cols) return false;
+#ifdef NEURO
+    const size_t row_capacity = cols * sizeof(Value);
+    if (m.capacity() != rows * row_capacity) return false;
+#else
+    const size_t row_capacity = cols;
+    if (m.capacity() != rows) return false;
+#endif
+    for (size_t r = 0; r < rows; ++r) {
+        if (m[r].size() != cols || m[r].capacity() != row_capacity) return false;
+    }
+    return true;
+}
+
+// Capture each buffer separately. Neither pin promises contiguous rows.
+template<size_t Rows>
+struct Storage {
+    const Matrix::MatrixRow<Value>* rows;
+    std::array<const Value*, Rows> buffers;
+
+    explicit Storage(const M& m) : rows(&m[0]) {
+        for (size_t r = 0; r < Rows; ++r) buffers[r] = &m[r][0];
+    }
+
+    bool intact(const M& m, size_t cols, int offset) const {
+        if (!capacities(m, Rows, cols) || &m[0] != rows) return false;
+        for (size_t r = 0; r < Rows; ++r) {
+            if (&m[r][0] != buffers[r]) return false;
+        }
+        return values(m, Rows, cols, offset);
+    }
+};
+
+void staged_case(bool construction, int slot) {
+    const std::string label = std::string("staged ") +
+        (construction ? "constructor " : "assignment ") + std::to_string(slot);
+    {
+        Value::reset();
+        M source(2, 3), dest(3, 2);
+        fill(source, 0);
+        fill(dest, -200);
+        const Storage<2> original_source(source);
+        const Storage<3> original_dest(dest);
+
+        Value::reset();
+        if (construction) Value::fail_constructor = slot;
+        else Value::fail_assignment = slot;
+        bool exact = false;
+        try {
+            staged_copy(dest, source);
+        } catch (const Fault& e) {
+            exact = e.marker == (construction ? 101 : 202);
+        }
+        const int row = (slot - 1) / 3;
+        check(exact, label + " exact_exception");
+        check(Value::constructors == (construction ? slot : (row + 1) * 3) &&
+              Value::assignments == (construction ? row * 3 : slot), label + " operation_counts");
+        Value::reset();
+        check(original_source.intact(source, 3, 0), label + " source_unchanged");
+        check(original_dest.intact(dest, 2, -200), label + " destination_unchanged");
+        check(Value::live == 12, label + " temporary_cleanup");
+
+        M& result = staged_copy(dest, source);
+        check(&result == &dest, label + " retry_returns_destination");
+        const bool copied = capacities(dest, 2, 3);
+        check(copied, label + " retry_shape_and_capacities");
+        check(copied && values(dest, 2, 3, 0), label + " retry_values");
+        if (copied) fill(dest, -300);
+        check(copied && original_source.intact(source, 3, 0), label + " independent_copy");
+        check(Value::live == 12, label + " retry_live_balance");
+    }
+    check(Value::live == 0, label + " final_destructor_balance");
+}
+
+void self_assignment(bool staged) {
+    const std::string label = staged ? "staged self " : "self ";
     Value::reset();
     {
-        M m(2,3);fill(m,0);auto* address=&m[0][0];const auto capacity=m.capacity();
-        Value::reset();Value::fail_constructor=Value::fail_assignment=1;
-        bool threw=false;M* result=nullptr;
-        try{result=&(m=m);}catch(...){threw=true;}
-        check(!threw&&result==&m,"self return_no_exception");
-        check(Value::constructors==0&&Value::assignments==0,"self no_element_operations");
+        M m(2, 3);
+        fill(m, 0);
+        const Storage<2> original(m);
         Value::reset();
-        check(values(m,2,3,0)&&m.capacity()==capacity&&&m[0][0]==address,"self state_preserved");
-        check(Value::live==6,"self live_balance");
+        Value::fail_constructor = Value::fail_assignment = 1;
+        M* result = nullptr;
+        try {
+            result = staged ? &staged_copy(m, m) : &(m = m);
+        } catch (...) {
+            // A throwing assignment cannot have returned the destination.
+        }
+        check(result == &m, label + "return_no_exception");
+        check(Value::constructors == 0 && Value::assignments == 0, label + "no_element_operations");
+        Value::reset();
+        check(original.intact(m, 3, 0), label + "state_preserved");
+        check(Value::live == 6, label + "live_balance");
     }
-    check(Value::live==0,"self final_destructor_balance");
+    check(Value::live == 0, label + "final_destructor_balance");
 }
+
 int main() {
     for(int i=1;i<=6;++i)one(true,i);
     for(int i=1;i<=6;++i)one(false,i);
-    self_assignment();
+    self_assignment(false);
+    for (int slot = 1; slot <= 6; ++slot) {
+        staged_case(true, slot);
+        staged_case(false, slot);
+    }
+    self_assignment(true);
     std::cout<<"RESULT passed="<<passed<<" failed="<<failed<<'\n';return failed?1:0;
 }
