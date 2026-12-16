@@ -1,6 +1,7 @@
 // Each executable includes exactly one immutable legacy implementation.
 #include LEGACY_HEADER
 #include <array>
+#include <new>
 #include <type_traits>
 #include <utility>
 #include <iostream>
@@ -8,6 +9,19 @@
 struct Fault { int marker; };
 struct Value {
     static int live, constructors, assignments, fail_constructor, fail_assignment;
+    // Only intercept element buffers, never the row table or test machinery.
+    inline static int attempts = 0, fail_buffer = -1, buffers = 0;
+    static void* operator new[](std::size_t bytes) {
+        if (++attempts == fail_buffer) throw std::bad_alloc{};
+        void* p = ::operator new[](bytes);
+        ++buffers;
+        return p;
+    }
+    static void operator delete[](void* p) noexcept {
+        --buffers;
+        ::operator delete[](p);
+    }
+
     int value=0;
     Value() { if (++constructors==fail_constructor) throw Fault{101}; ++live; }
     Value(const Value& x):value(x.value) { ++live; }
@@ -16,7 +30,10 @@ struct Value {
         value=x.value; return *this;
     }
     ~Value() { --live; }
-    static void reset() { constructors=assignments=0; fail_constructor=fail_assignment=-1; }
+    static void reset() {
+        constructors = assignments = attempts = 0;
+        fail_constructor = fail_assignment = fail_buffer = -1;
+    }
 };
 int Value::live=0,Value::constructors=0,Value::assignments=0;
 int Value::fail_constructor=-1,Value::fail_assignment=-1;
@@ -177,6 +194,77 @@ void staged_case(bool construction, int slot) {
     check(Value::live == 0, label + " final_destructor_balance");
 }
 
+#ifndef NEURO
+bool partial_bitmap_copy(const M& dest, size_t completed) {
+    if (dest.rows() != 2 || dest.cols() != 3 || dest.size() != 6 || dest.capacity() != 2)
+        return false;
+    for (size_t r = 0; r < 2; ++r) {
+        // The failed row has already published its size but has no buffer.
+        const size_t expected = r <= completed ? 3 : 0;
+        if (dest[r].size() != expected || dest[r].capacity() != expected) return false;
+        if (r < completed) {
+            for (size_t c = 0; c < 3; ++c)
+                if (dest[r][c].value != sentinel(r, c)) return false;
+        }
+    }
+    return true;
+}
+#endif
+
+void allocation_case(bool staged, int slot) {
+    const std::string label = std::string(staged ? "staged" : "direct") +
+        " row allocation " + std::to_string(slot);
+    {
+        Value::reset();
+        M source(2, 3), dest(3, 2);
+        fill(source, 0);
+        fill(dest, -200);
+        const Storage<2> original_source(source);
+        const Storage<3> original_dest(dest);
+        auto assign = [&]() -> M& {
+            return staged ? staged_copy(dest, source) : (dest = source);
+        };
+
+        Value::reset();
+        Value::fail_buffer = slot;
+        bool propagated = false;
+        try {
+            assign();
+        } catch (const std::bad_alloc&) {
+            propagated = true;
+        }
+        const int completed = slot - 1;
+        check(propagated, label + " bad_alloc");
+        check(Value::attempts == slot, label + " allocation_site");
+        check(Value::constructors == 3 * completed && Value::assignments == 3 * completed,
+              label + " completed_element_operations");
+        Value::reset();
+        check(original_source.intact(source, 3, 0), label + " source_unchanged");
+
+#ifndef NEURO
+        if (!staged) {
+            check(partial_bitmap_copy(dest, completed), label + " partial_destination");
+            check(Value::buffers == 2 + completed, label + " partial_buffers");
+            check(Value::live == 6 + 3 * completed, label + " partial_elements");
+        } else
+#endif
+        {
+            check(original_dest.intact(dest, 2, -200), label + " destination_unchanged");
+            check(Value::buffers == 5, label + " temporary_buffers_released");
+            check(Value::live == 12, label + " temporary_elements_destroyed");
+        }
+
+        M& result = assign();
+        check(&result == &dest, label + " retry_returns_destination");
+        const bool copied = capacities(dest, 2, 3) && values(dest, 2, 3, 0);
+        check(copied, label + " retry_shape_capacity_values");
+        if (copied) fill(dest, -300);
+        check(copied && original_source.intact(source, 3, 0), label + " independent_copy");
+        check(Value::buffers == 4 && Value::live == 12, label + " retry_balance");
+    }
+    check(Value::buffers == 0 && Value::live == 0, label + " final_balance");
+}
+
 void self_assignment(bool staged) {
     const std::string label = staged ? "staged self " : "self ";
     Value::reset();
@@ -210,5 +298,9 @@ int main() {
         staged_case(false, slot);
     }
     self_assignment(true);
+    for (int slot = 1; slot <= 2; ++slot) {
+        allocation_case(false, slot);
+        allocation_case(true, slot);
+    }
     std::cout<<"RESULT passed="<<passed<<" failed="<<failed<<'\n';return failed?1:0;
 }
