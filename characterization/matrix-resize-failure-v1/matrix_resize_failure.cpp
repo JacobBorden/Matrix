@@ -1,6 +1,7 @@
 // Exactly one immutable legacy definition per executable.
 #include LEGACY_HEADER
 #include <iostream>
+#include <new>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -8,15 +9,31 @@
 struct Fault { int marker; };
 struct Value {
     static int live, constructors, assignments, fail_constructor, fail_assignment;
+    // Only intercept element buffers, never the row table or test machinery.
+    inline static int attempts = 0, fail_buffer = -1, buffers = 0;
+    static void* operator new[](std::size_t bytes) {
+        if (++attempts == fail_buffer) throw std::bad_alloc{};
+        void* p = ::operator new[](bytes);
+        ++buffers;
+        return p;
+    }
+    static void operator delete[](void* p) noexcept {
+        --buffers;
+        ::operator delete[](p);
+    }
+
     int value=0;
     Value() { if (++constructors==fail_constructor) throw Fault{101}; ++live; }
-    Value(const Value& other):value(other.value) { ++live; }
-    Value& operator=(const Value& other) {
+    Value(const Value& x):value(x.value) { ++live; }
+    Value& operator=(const Value& x) {
         if (++assignments==fail_assignment) throw Fault{202};
-        value=other.value; return *this;
+        value=x.value; return *this;
     }
     ~Value() { --live; }
-    static void reset() { constructors=assignments=0; fail_constructor=fail_assignment=-1; }
+    static void reset() {
+        constructors = assignments = attempts = 0;
+        fail_constructor = fail_assignment = fail_buffer = -1;
+    }
 };
 int Value::live=0,Value::constructors=0,Value::assignments=0;
 int Value::fail_constructor=-1,Value::fail_assignment=-1;
@@ -27,52 +44,75 @@ void check(bool ok,const std::string& s) {
 using M=Matrix::Matrix<Value>;
 int sentinel(size_t r,size_t c) { return int(17+31*r+7*c); }
 // Independent operation schedule for this specific 2x3 -> 3x5 resize.
-// Each entry is one default construction or copy assignment, with its row stage.
-struct Event { bool construction; int row; };
+enum class Op { buffer, constructor, assignment };
+struct Event {
+    Op op;
+    int row, buffers, ctors, assigns;
+
+    std::string label() const {
+        if (op == Op::buffer) return "row allocation " + std::to_string(buffers);
+        if (op == Op::constructor) return "constructor " + std::to_string(ctors);
+        return "assignment " + std::to_string(assigns);
+    }
+
+    template<class Resize>
+    bool inject(Resize resize) const {
+        Value::reset();
+        if (op == Op::buffer) Value::fail_buffer = buffers;
+        if (op == Op::constructor) Value::fail_constructor = ctors;
+        if (op == Op::assignment) Value::fail_assignment = assigns;
+        try {
+            resize();
+        } catch (const std::bad_alloc&) {
+            return op == Op::buffer && Value::attempts == buffers;
+        } catch (const Fault& e) {
+            return (op == Op::constructor && e.marker == 101) ||
+                   (op == Op::assignment && e.marker == 202);
+        }
+        return false;
+    }
+};
+
 std::vector<Event> schedule(bool staged) {
     std::vector<Event> events;
-    auto add=[&](bool construction,int row,int n) {
-        for(int i=0;i<n;++i)events.push_back({construction,row});
+    int buffers = 0, ctors = 0, assigns = 0;
+    auto row_buffer = [&](int row, int constructions, int assignments) {
+        events.push_back({Op::buffer, row, ++buffers, ctors, assigns});
+        for (int i = 0; i < constructions; ++i)
+            events.push_back({Op::constructor, row, buffers, ++ctors, assigns});
+        for (int i = 0; i < assignments; ++i)
+            events.push_back({Op::assignment, row, buffers, ctors, ++assigns});
     };
     if (staged) {
-        // Both matrix copy constructors assign one freshly allocated row at a time.
-        for (int row = 0; row < 2; ++row) {
-            add(true, row, 3);
-            add(false, row, 3);
-        }
+        row_buffer(0, 3, 3);
+        row_buffer(1, 3, 3);
     }
 #ifdef NEURO
-    add(true,0,5);add(false,0,3);
-    add(true,1,5);add(false,1,3);
-    add(true,2,5);
+    row_buffer(0, 5, 3);
+    row_buffer(1, 5, 3);
+    row_buffer(2, 5, 0);
 #else
-    // Bitmap moves both original rows first, then constructs/fills the new row.
-    add(true,2,5);add(true,2,1);add(false,2,5);
-    add(true,0,5);add(false,0,3);
-    add(true,1,5);add(false,1,3);
-    add(true,2,5);add(false,2,5); // Even equal-size rows are reallocated.
+    // Bitmap initializes the third row with five elements and one fill temporary.
+    row_buffer(2, 6, 5);
+    row_buffer(0, 5, 3);
+    row_buffer(1, 5, 3);
+    row_buffer(2, 5, 5); // Even equal-size rows are reallocated.
 #endif
     return events;
 }
-void one(const Event& event,int ctor_count,int assign_count) {
+
+void direct_case(const Event& event, int expected_buffers) {
     Value::reset();
-    const std::string label=(event.construction?"constructor ":"assignment ")+
-        std::to_string(event.construction?ctor_count:assign_count);
+    const std::string label = event.label();
     {
         M matrix(2,3);
         for(size_t r=0;r<2;++r)for(size_t c=0;c<3;++c)matrix[r][c].value=sentinel(r,c);
         auto* second_row_address=&matrix[1][0];const auto capacity=matrix.capacity();
+        const bool exact = event.inject([&] { matrix.resize(3, 5); });
+        check(exact, label + " exact_exception");
+        check(Value::constructors == event.ctors, label + " exact_constructor_count");
+        check(Value::assignments == event.assigns, label + " exact_assignment_count");
         Value::reset();
-        if(event.construction)Value::fail_constructor=ctor_count;
-        else Value::fail_assignment=assign_count;
-        bool exact=false,wrong=false;
-        try { matrix.resize(3,5); }catch(const Fault& e){exact=e.marker==(event.construction?101:202);}
-        catch(...){wrong=true;}
-        const int actual_ctors=Value::constructors,actual_assigns=Value::assignments;
-        Value::reset();
-        check(exact&&!wrong,label+" exact_exception");
-        check(actual_ctors==ctor_count,label+" exact_constructor_count");
-        check(actual_assigns==assign_count,label+" exact_assignment_count");
         check(matrix.rows()==2&&matrix.cols()==3&&matrix.size()==6,label+" unchanged_matrix_metadata");
         check(matrix.capacity()==capacity,label+" unchanged_matrix_capacity");
 #ifdef NEURO
@@ -101,6 +141,7 @@ void one(const Event& event,int ctor_count,int assign_count) {
         check(values,label+" safely_observable_surviving_values");
         check(identity,label+" surviving_storage_identity");
         check(Value::live==(survives?3:0),label+" temporary_and_moved_storage_destroyed");
+        check(Value::buffers == (survives ? 1 : 0), label + " surviving_buffers");
         matrix.resize(3,5);
         bool shape=matrix.rows()==3&&matrix.cols()==5&&matrix.size()==15;
         bool retry_values=true;
@@ -115,7 +156,10 @@ void one(const Event& event,int ctor_count,int assign_count) {
         check(shape,label+" retry_restores_consistent_shape");
         check(retry_values,label+" retry_preserves_only_surviving_values");
         check(Value::live==15,label+" retry_live_balance");
+        check(Value::attempts == expected_buffers, label + " retry_allocation_count");
+        check(Value::buffers == 3, label + " retry_buffers");
     }
+    check(Value::buffers == 0, label + " final_buffer_balance");
     check(Value::live==0,label+" final_destructor_balance");
 }
 // Fixture-only candidate for the strong exception guarantee. The original
@@ -153,10 +197,8 @@ bool has_values(M& matrix) {
     return true;
 }
 
-void staged_case(const Event& event, int ctors, int assigns) {
-    const std::string label = std::string("staged ") +
-        (event.construction ? "constructor " : "assignment ") +
-        std::to_string(event.construction ? ctors : assigns);
+void staged_case(const Event& event, int expected_buffers) {
+    const std::string label = "staged " + event.label();
     {
         M matrix(2, 3);
         for (size_t r = 0; r < 2; ++r)
@@ -165,17 +207,9 @@ void staged_case(const Event& event, int ctors, int assigns) {
         auto* first = &matrix[0][0];
         auto* second = &matrix[1][0];
 
-        Value::reset();
-        if (event.construction) Value::fail_constructor = ctors;
-        else Value::fail_assignment = assigns;
-        bool exact = false;
-        try {
-            staged_resize(matrix, 3, 5);
-        } catch (const Fault& e) {
-            exact = e.marker == (event.construction ? 101 : 202);
-        }
+        const bool exact = event.inject([&] { staged_resize(matrix, 3, 5); });
         check(exact, label + " exact_exception");
-        check(Value::constructors == ctors && Value::assignments == assigns,
+        check(Value::constructors == event.ctors && Value::assignments == event.assigns,
               label + " exact_operation_counts");
         Value::reset();
 
@@ -187,27 +221,24 @@ void staged_case(const Event& event, int ctors, int assigns) {
         check(intact && has_values(matrix), label + " original_values");
         check(Value::live == 6, label + " temporary_cleanup");
 
+        check(Value::buffers == 2, label + " original_buffers_only");
         if (intact) staged_resize(matrix, 3, 5);
         const bool grown = intact && has_shape(matrix, 3, 5);
         check(grown, label + " retry_shape_and_capacities");
         check(grown && has_values(matrix), label + " retry_prefix_and_defaults");
         check(Value::live == 15, label + " retry_live_balance");
+        check(Value::attempts == expected_buffers, label + " retry_allocation_count");
+        check(Value::buffers == 3, label + " retry_buffers");
     }
+    check(Value::buffers == 0, label + " final_buffer_balance");
     check(Value::live == 0, label + " final_destructor_balance");
 }
 
 int main() {
-    int ctors=0,assigns=0;
-    for(const auto& event:schedule(false)) {
-        if(event.construction)++ctors;else ++assigns;
-        one(event,ctors,assigns);
-    }
-    ctors = assigns = 0;
-    for (const auto& event : schedule(true)) {
-        if (event.construction) ++ctors;
-        else ++assigns;
-        staged_case(event, ctors, assigns);
-    }
+    const auto direct = schedule(false);
+    const auto staged = schedule(true);
+    for (const auto& event : direct) direct_case(event, direct.back().buffers);
+    for (const auto& event : staged) staged_case(event, staged.back().buffers);
     check(Value::live==0,"all_cases_destroyed");
     std::cout<<"RESULT passed="<<passed<<" failed="<<failed<<'\n';return failed?1:0;
 }

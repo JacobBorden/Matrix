@@ -14,28 +14,30 @@ python3 characterization/matrix-resize-failure-v1/run.py --output /absolute/evid
 The runner verifies all pinned input hashes, then builds separate Neuro C++17
 and Bitmap C++20 executables in GCC Debug, Release with NDEBUG, and ASan+UBSan.
 Checks remain active in Release. Sanitizer findings stop the affected run.
-Each Neuro execution requires 679 checks and each Bitmap execution requires
-1095, for 5322 checks across six executions.
+Each Neuro execution requires 1027 checks and each Bitmap execution requires
+1605, for 7896 checks across six executions.
 Exact commands, compiler/platform, exit codes and complete logs are saved.
 
 ## Direct legacy resize
 
-The original 316 Neuro and 556 Bitmap checks remain as diagnostic controls.
+Each direct failure case checks 19 predicates. Each executable also checks
+that no elements remain live at the end.
 A nonnumeric throwing Value starts in an asymmetric 2x3 matrix and attempts
 resize(3,5). A literal independent operation schedule identifies every selected
-default-constructor and copy-assignment site. Each case throws before mutation
-at one site and requires the exact marker and both operation counts.
+row allocation, default construction and copy assignment. Each case injects
+one fault and checks the exception and both element operation counts.
 
 * Neuro processes rows in order, moving each original row before resizing it.
   Failures in row 0 destroy that row but preserve row 1, including its address
   and all three sentinel values. Later failures destroy both original rows.
-  The schedule covers 15 constructor and six assignment failures (21 cases).
+  The 24 cases cover three allocations, 15 default constructions and six
+  assignments.
 * Bitmap moves both original rows before constructing the new third row or
   resizing any row. Every selected failure leaves both original rows moved out.
   Its new-row initialization constructs five elements plus a temporary Value,
   then assigns that default value to five elements. It subsequently reallocates
-  all three rows, including the already matching third row. The schedule covers
-  21 constructor and 16 assignment failures (37 cases).
+  all three rows, including the already matching third row. The 41 cases cover
+  four allocations, 21 default constructions and 16 assignments.
 
 Both retain original matrix rows/cols/size/capacity metadata after these failures,
 but individual rows can be empty. The harness reads row metadata and only accesses
@@ -51,12 +53,13 @@ shape relationships; neither is a required shared-package compatibility behavior
 The fixture's `staged_resize` copies the original, resizes the copy with the
 pinned implementation, then commits by move assignment. Both pins must support
 nonthrowing move assignment. The extra full copy costs time and storage and
-introduces twelve additional failure sites, three default constructions and
-three assignments per original row. This is a reference for review before
-extraction. It does not change the public API or prescribe a production algorithm.
+introduces fourteen additional failure sites. Each original row requires one
+buffer allocation, three default constructions and three assignments. This fixture
+lets reviewers evaluate the guarantee before choosing a production algorithm.
+The public API is unchanged.
 
-The staged cases inject at those twelve sites and every original resize site
-(33 Neuro cases and 49 Bitmap cases). Each case checks eleven predicates.
+The staged cases inject at those fourteen sites and every original resize site
+(38 Neuro cases and 55 Bitmap cases). Each case checks 15 predicates.
 The exact exception must propagate at the expected operation counts. The caller
 must retain the original matrix and row dimensions, capacities, row array,
 both element buffers and all six values. Only the original six elements may
@@ -65,9 +68,28 @@ nine default values and fifteen live elements. Scope exit must destroy all of
 them. Neuro reports capacity in bytes. Bitmap reports row count for the matrix
 and element count for each row. Successful growth may invalidate references.
 
+## Row buffer allocation failures
+
+Only the fixture's `Value::operator new[]` injects `std::bad_alloc`. Each
+allocation case checks the failed attempt number and the constructor and
+assignment counts reached before the throw. The two staged copy buffers
+precede the same growth sequence as direct resize.
+
+| Pin | Direct buffer order (zero-based rows) | Direct failure leaves | Staged failure leaves |
+| --- | --- | --- | --- |
+| Neuro | 0, 1, 2 | Row 1 only on the first failure, otherwise neither row | Both original rows at all five sites |
+| Bitmap | 2, 0, 1, 2 | Neither original row at any site | Both original rows at all six sites |
+
+Every case, including element faults, counts outstanding buffers after
+unwinding, after retry and after destruction. A successful retry must make
+exactly the scheduled number of allocations and keep three buffers. This
+also detects an allocation added after the last scheduled failure. No
+buffers may remain after destruction.
+
 Scope is this exact growth shape and throw-before-mutation Value, with no OpenMP
-execution. It does not qualify actual Pixel, bad_alloc, shrink/equal-size/zero
-matrix cases, arbitrary element side effects, throwing destructors, Windows/MSVC,
+execution. It does not qualify actual Pixel, outer row table allocation
+failures, general memory exhaustion, shrink/equal-size/zero matrix cases,
+arbitrary element side effects, throwing destructors, Windows/MSVC,
 strict Neuro C++20, full characterization, extraction, a package version or
 consumer migration. Existing normal-storage and row-resize evidence retains its
 own scope. Independent fixture and exception-contract review remains required.

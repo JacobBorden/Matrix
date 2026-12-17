@@ -29,7 +29,8 @@ for owner,std,header in [('neuro','c++17','src/math/matrix.h'),('bitmap','c++20'
         if owner=='neuro':cmd+=['-DNEURO=1']
         cmd+=['-DLEGACY_HEADER="'+str(legacy/'legacy'/owner/header)+'"',str(root/'matrix_resize_failure.cpp'),'-o',str(exe)]
         if run(owner+'-'+mode+'-build',cmd)==0:run(owner+'-'+mode+'-tests',[str(exe)],True)
-expected={'neuro':316 + 33 * 11,'bitmap':556 + 49 * 11}
+# Direct sites, staged sites and the final lifetime check.
+expected = {'neuro': 24 * 19 + 38 * 15 + 1, 'bitmap': 41 * 19 + 55 * 15 + 1}
 summary=dict(sources=sources,results=results,expected_groups_per_execution=expected,expected_executions=6)
 (out/'results.json').write_text(json.dumps(summary,indent=2)+'\n')
 bad=any(r['exit_code']!=0 or ('passed' in r and (r['passed']!=expected[r['label'].split('-')[0]] or r['failed']!=0)) for r in results)
