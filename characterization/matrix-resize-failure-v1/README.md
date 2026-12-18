@@ -14,17 +14,17 @@ python3 characterization/matrix-resize-failure-v1/run.py --output /absolute/evid
 The runner verifies all pinned input hashes, then builds separate Neuro C++17
 and Bitmap C++20 executables in GCC Debug, Release with NDEBUG, and ASan+UBSan.
 Checks remain active in Release. Sanitizer findings stop the affected run.
-Each Neuro execution requires 1027 checks and each Bitmap execution requires
-1605, for 7896 checks across six executions.
+Each Neuro execution requires 1081 checks and each Bitmap execution requires
+1659, for 8220 checks across six executions.
 Exact commands, compiler/platform, exit codes and complete logs are saved.
 
 ## Direct legacy resize
 
-Each direct failure case checks 19 predicates. Each executable also checks
-that no elements remain live at the end.
+Each direct row or element failure case checks 19 predicates. Each executable
+also checks that no elements remain live at the end.
 A nonnumeric throwing Value starts in an asymmetric 2x3 matrix and attempts
 resize(3,5). A literal independent operation schedule identifies every selected
-row allocation, default construction and copy assignment. Each case injects
+row buffer allocation, default construction and copy assignment. Each case injects
 one fault and checks the exception and both element operation counts.
 
 * Neuro processes rows in order, moving each original row before resizing it.
@@ -33,7 +33,7 @@ one fault and checks the exception and both element operation counts.
   The 24 cases cover three allocations, 15 default constructions and six
   assignments.
 * Bitmap moves both original rows before constructing the new third row or
-  resizing any row. Every selected failure leaves both original rows moved out.
+  resizing any row. Row and element failures leave both originals moved out.
   Its new-row initialization constructs five elements plus a temporary Value,
   then assigns that default value to five elements. It subsequently reallocates
   all three rows, including the already matching third row. The 41 cases cover
@@ -53,13 +53,14 @@ shape relationships; neither is a required shared-package compatibility behavior
 The fixture's `staged_resize` copies the original, resizes the copy with the
 pinned implementation, then commits by move assignment. Both pins must support
 nonthrowing move assignment. The extra full copy costs time and storage and
-introduces fourteen additional failure sites. Each original row requires one
+introduces fourteen additional row buffer and element failure sites, plus
+one outer table allocation. Each original row requires one
 buffer allocation, three default constructions and three assignments. This fixture
 lets reviewers evaluate the guarantee before choosing a production algorithm.
 The public API is unchanged.
 
-The staged cases inject at those fourteen sites and every original resize site
-(38 Neuro cases and 55 Bitmap cases). Each case checks 15 predicates.
+The staged cases cover these fourteen sites and the original row and element
+faults (38 Neuro cases and 55 Bitmap cases). Each case checks 15 predicates.
 The exact exception must propagate at the expected operation counts. The caller
 must retain the original matrix and row dimensions, capacities, row array,
 both element buffers and all six values. Only the original six elements may
@@ -70,9 +71,9 @@ and element count for each row. Successful growth may invalidate references.
 
 ## Row buffer allocation failures
 
-Only the fixture's `Value::operator new[]` injects `std::bad_alloc`. Each
-allocation case checks the failed attempt number and the constructor and
-assignment counts reached before the throw. The two staged copy buffers
+The fixture's `Value::operator new[]` injects `std::bad_alloc` for element
+buffers. Each case checks the failed attempt number and the constructor
+and assignment counts reached before the throw. The two staged copy buffers
 precede the same growth sequence as direct resize.
 
 | Pin | Direct buffer order (zero-based rows) | Direct failure leaves | Staged failure leaves |
@@ -86,10 +87,36 @@ exactly the scheduled number of allocations and keep three buffers. This
 also detects an allocation added after the last scheduled failure. No
 buffers may remain after destruction.
 
+## Outer row table allocation failures
+
+Both pins allocate the new row table before moving any rows. Direct growth
+therefore preserves both original rows if this allocation fails. The data
+loss described above starts later, during row or element operations.
+
+Each pin runs three additional cases with 18 checks each.
+
+| Failed table | Prior element buffers allocated during the operation | Prior default constructions | Prior assignments |
+| --- | ---: | ---: | ---: |
+| Direct growth | 0 | 0 | 0 |
+| Staging copy | 0 | 0 | 0 |
+| Growth of the completed copy | 2 | 6 | 6 |
+
+Each case requires `std::bad_alloc` at the specified attempt, no net gain or
+loss of tables, and the same storage, value, lifetime and retry checks as
+staged row failures. Retry must allocate one table for direct growth or two
+for staging, ending with one replacement table.
+
+The test executable replaces global array allocation and both sized and
+unsized array deletion. A scoped probe counts only during the operation on
+the current thread. The separate `Value[]` allocation pair calls scalar
+allocation and deallocation directly, so element buffers bypass the probe.
+Only the row tables use global array allocation in these pinned operations.
+Recheck that assumption if the implementations or toolchain change.
+
 Scope is this exact growth shape and throw-before-mutation Value, with no OpenMP
-execution. It does not qualify actual Pixel, outer row table allocation
-failures, general memory exhaustion, shrink/equal-size/zero matrix cases,
-arbitrary element side effects, throwing destructors, Windows/MSVC,
+execution. It does not qualify actual Pixel, general memory exhaustion,
+shrink/equal-size/zero matrix cases, arbitrary element side effects,
+throwing destructors, Windows/MSVC,
 strict Neuro C++20, full characterization, extraction, a package version or
 consumer migration. Existing normal-storage and row-resize evidence retains its
 own scope. Independent fixture and exception-contract review remains required.

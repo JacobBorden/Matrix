@@ -6,6 +6,34 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+// Value[] uses its own allocation pair below. During these single-threaded
+// operations the only remaining array new-expressions allocate MatrixRow[].
+// Count net changes too: a successful resize replaces one existing table.
+struct TableProbe {
+    inline static thread_local TableProbe* active = nullptr;
+    int fail_at, attempts = 0, balance = 0;
+
+    explicit TableProbe(int site) : fail_at(site) { active = this; }
+    ~TableProbe() { active = nullptr; }
+    TableProbe(const TableProbe&) = delete;
+    TableProbe& operator=(const TableProbe&) = delete;
+};
+
+void* operator new[](std::size_t bytes) {
+    auto* probe = TableProbe::active;
+    if (probe && ++probe->attempts == probe->fail_at) throw std::bad_alloc{};
+    void* p = ::operator new(bytes);
+    if (probe) ++probe->balance;
+    return p;
+}
+void operator delete[](void* p) noexcept {
+    if (p && TableProbe::active) --TableProbe::active->balance;
+    ::operator delete(p);
+}
+void operator delete[](void* p, std::size_t) noexcept {
+    ::operator delete[](p);
+}
+
 struct Fault { int marker; };
 struct Value {
     static int live, constructors, assignments, fail_constructor, fail_assignment;
@@ -13,13 +41,13 @@ struct Value {
     inline static int attempts = 0, fail_buffer = -1, buffers = 0;
     static void* operator new[](std::size_t bytes) {
         if (++attempts == fail_buffer) throw std::bad_alloc{};
-        void* p = ::operator new[](bytes);
+        void* p = ::operator new(bytes);
         ++buffers;
         return p;
     }
     static void operator delete[](void* p) noexcept {
         --buffers;
-        ::operator delete[](p);
+        ::operator delete(p);
     }
 
     int value=0;
@@ -44,12 +72,14 @@ void check(bool ok,const std::string& s) {
 using M=Matrix::Matrix<Value>;
 int sentinel(size_t r,size_t c) { return int(17+31*r+7*c); }
 // Independent operation schedule for this specific 2x3 -> 3x5 resize.
-enum class Op { buffer, constructor, assignment };
+enum class Op { table, buffer, constructor, assignment };
 struct Event {
     Op op;
     int row, buffers, ctors, assigns;
+    int table = 0;
 
     std::string label() const {
+        if (op == Op::table) return "table allocation " + std::to_string(table);
         if (op == Op::buffer) return "row allocation " + std::to_string(buffers);
         if (op == Op::constructor) return "constructor " + std::to_string(ctors);
         return "assignment " + std::to_string(assigns);
@@ -64,6 +94,8 @@ struct Event {
         try {
             resize();
         } catch (const std::bad_alloc&) {
+            if (op == Op::table)
+                return TableProbe::active->attempts == table && Value::attempts == buffers;
             return op == Op::buffer && Value::attempts == buffers;
         } catch (const Fault& e) {
             return (op == Op::constructor && e.marker == 101) ||
@@ -197,8 +229,9 @@ bool has_values(M& matrix) {
     return true;
 }
 
-void staged_case(const Event& event, int expected_buffers) {
-    const std::string label = "staged " + event.label();
+// Table allocation precedes any row moves, even on the direct path.
+void preservation_case(const Event& event, int expected_buffers, bool staged) {
+    const std::string label = (staged ? "staged " : "direct ") + event.label();
     {
         M matrix(2, 3);
         for (size_t r = 0; r < 2; ++r)
@@ -207,7 +240,19 @@ void staged_case(const Event& event, int expected_buffers) {
         auto* first = &matrix[0][0];
         auto* second = &matrix[1][0];
 
-        const bool exact = event.inject([&] { staged_resize(matrix, 3, 5); });
+        auto grow = [&] {
+            if (staged) staged_resize(matrix, 3, 5);
+            else matrix.resize(3, 5);
+        };
+        bool exact;
+        int table_balance;
+        {
+            TableProbe probe(event.table);
+            exact = event.inject(grow);
+            table_balance = probe.balance;
+        }
+        if (event.op == Op::table)
+            check(table_balance == 0, label + " temporary_tables_released");
         check(exact, label + " exact_exception");
         check(Value::constructors == event.ctors && Value::assignments == event.assigns,
               label + " exact_operation_counts");
@@ -222,7 +267,17 @@ void staged_case(const Event& event, int expected_buffers) {
         check(Value::live == 6, label + " temporary_cleanup");
 
         check(Value::buffers == 2, label + " original_buffers_only");
-        if (intact) staged_resize(matrix, 3, 5);
+        int table_attempts;
+        {
+            TableProbe probe(0);
+            if (intact) grow();
+            table_attempts = probe.attempts;
+            table_balance = probe.balance;
+        }
+        if (event.op == Op::table) {
+            check(table_attempts == (staged ? 2 : 1), label + " retry_table_count");
+            check(table_balance == 0, label + " retry_table_replaced");
+        }
         const bool grown = intact && has_shape(matrix, 3, 5);
         check(grown, label + " retry_shape_and_capacities");
         check(grown && has_values(matrix), label + " retry_prefix_and_defaults");
@@ -238,7 +293,14 @@ int main() {
     const auto direct = schedule(false);
     const auto staged = schedule(true);
     for (const auto& event : direct) direct_case(event, direct.back().buffers);
-    for (const auto& event : staged) staged_case(event, staged.back().buffers);
+    for (const auto& event : staged) preservation_case(event, staged.back().buffers, true);
+    // Direct growth and the staging copy each start with a table. Staged
+    // growth reaches the next table only after copying both three-value rows.
+    const Event first_table{Op::table, -1, 0, 0, 0, 1};
+    const Event second_table{Op::table, -1, 2, 6, 6, 2};
+    preservation_case(first_table, direct.back().buffers, false);
+    preservation_case(first_table, staged.back().buffers, true);
+    preservation_case(second_table, staged.back().buffers, true);
     check(Value::live==0,"all_cases_destroyed");
     std::cout<<"RESULT passed="<<passed<<" failed="<<failed<<'\n';return failed?1:0;
 }
