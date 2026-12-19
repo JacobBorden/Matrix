@@ -6,6 +6,35 @@
 #include <utility>
 #include <iostream>
 #include <string>
+
+// Value[] uses its own allocation pair below. During these single-threaded
+// operations the only remaining array new-expressions allocate MatrixRow[].
+// Count net changes too: a successful assignment replaces one existing table.
+struct TableProbe {
+    inline static thread_local TableProbe* active = nullptr;
+    int fail_at, attempts = 0, balance = 0;
+
+    explicit TableProbe(int site) : fail_at(site) { active = this; }
+    ~TableProbe() { active = nullptr; }
+    TableProbe(const TableProbe&) = delete;
+    TableProbe& operator=(const TableProbe&) = delete;
+};
+
+void* operator new[](std::size_t bytes) {
+    auto* probe = TableProbe::active;
+    if (probe && ++probe->attempts == probe->fail_at) throw std::bad_alloc{};
+    void* p = ::operator new(bytes);
+    if (probe) ++probe->balance;
+    return p;
+}
+void operator delete[](void* p) noexcept {
+    if (p && TableProbe::active) --TableProbe::active->balance;
+    ::operator delete(p);
+}
+void operator delete[](void* p, std::size_t) noexcept {
+    ::operator delete[](p);
+}
+
 struct Fault { int marker; };
 struct Value {
     static int live, constructors, assignments, fail_constructor, fail_assignment;
@@ -13,13 +42,13 @@ struct Value {
     inline static int attempts = 0, fail_buffer = -1, buffers = 0;
     static void* operator new[](std::size_t bytes) {
         if (++attempts == fail_buffer) throw std::bad_alloc{};
-        void* p = ::operator new[](bytes);
+        void* p = ::operator new(bytes);
         ++buffers;
         return p;
     }
     static void operator delete[](void* p) noexcept {
         --buffers;
-        ::operator delete[](p);
+        ::operator delete(p);
     }
 
     int value=0;
@@ -209,11 +238,30 @@ bool partial_bitmap_copy(const M& dest, size_t completed) {
     }
     return true;
 }
+
+// Bitmap publishes the new matrix shape before it replaces the old rows.
+// Stay within both the advertised dimensions and the original buffers.
+bool bitmap_table_failure(const M& dest, const Storage<3>& original) {
+    if (dest.rows() != 2 || dest.cols() != 3 || dest.size() != 6 ||
+        dest.capacity() != 2 || &dest[0] != original.rows) return false;
+    for (size_t r = 0; r < 2; ++r) {
+        if (dest[r].size() != 2 || dest[r].capacity() != 2 ||
+            &dest[r][0] != original.buffers[r]) return false;
+        for (size_t c = 0; c < 2; ++c)
+            if (dest[r][c].value != sentinel(r, c) - 200) return false;
+    }
+    return true;
+}
 #endif
 
-void allocation_case(bool staged, int slot) {
+// The value counts attempted element buffer allocations at the fault.
+enum class Allocation { table = 0, first_buffer = 1, second_buffer = 2 };
+
+void allocation_case(bool staged, Allocation site) {
+    const bool table = site == Allocation::table;
+    const int slot = static_cast<int>(site);
     const std::string label = std::string(staged ? "staged" : "direct") +
-        " row allocation " + std::to_string(slot);
+        (table ? " table allocation" : " row allocation " + std::to_string(slot));
     {
         Value::reset();
         M source(2, 3), dest(3, 2);
@@ -226,15 +274,22 @@ void allocation_case(bool staged, int slot) {
         };
 
         Value::reset();
-        Value::fail_buffer = slot;
+        if (!table) Value::fail_buffer = slot;
         bool propagated = false;
-        try {
-            assign();
-        } catch (const std::bad_alloc&) {
-            propagated = true;
+        int attempts, balance;
+        {
+            TableProbe probe(table ? 1 : -1);
+            try {
+                assign();
+            } catch (const std::bad_alloc&) {
+                propagated = true;
+            }
+            attempts = probe.attempts;
+            balance = probe.balance;
         }
-        const int completed = slot - 1;
+        const int completed = table ? 0 : slot - 1;
         check(propagated, label + " bad_alloc");
+        check(attempts == 1 && balance == 0, label + " table_attempt_and_balance");
         check(Value::attempts == slot, label + " allocation_site");
         check(Value::constructors == 3 * completed && Value::assignments == 3 * completed,
               label + " completed_element_operations");
@@ -242,20 +297,32 @@ void allocation_case(bool staged, int slot) {
         check(original_source.intact(source, 3, 0), label + " source_unchanged");
 
 #ifndef NEURO
-        if (!staged) {
+        if (!staged && !table) {
             check(partial_bitmap_copy(dest, completed), label + " partial_destination");
             check(Value::buffers == 2 + completed, label + " partial_buffers");
             check(Value::live == 6 + 3 * completed, label + " partial_elements");
         } else
 #endif
         {
-            check(original_dest.intact(dest, 2, -200), label + " destination_unchanged");
+#ifndef NEURO
+            if (!staged)
+                check(bitmap_table_failure(dest, original_dest), label + " new_shape_old_rows");
+            else
+#endif
+                check(original_dest.intact(dest, 2, -200), label + " destination_unchanged");
             check(Value::buffers == 5, label + " temporary_buffers_released");
             check(Value::live == 12, label + " temporary_elements_destroyed");
         }
 
-        M& result = assign();
-        check(&result == &dest, label + " retry_returns_destination");
+        M* result;
+        {
+            TableProbe retry(-1);
+            result = &assign();
+            attempts = retry.attempts;
+            balance = retry.balance;
+        }
+        check(attempts == 1 && balance == 0, label + " retry_replaces_one_table");
+        check(result == &dest, label + " retry_returns_destination");
         const bool copied = capacities(dest, 2, 3) && values(dest, 2, 3, 0);
         check(copied, label + " retry_shape_capacity_values");
         if (copied) fill(dest, -300);
@@ -298,9 +365,9 @@ int main() {
         staged_case(false, slot);
     }
     self_assignment(true);
-    for (int slot = 1; slot <= 2; ++slot) {
-        allocation_case(false, slot);
-        allocation_case(true, slot);
+    for (auto site : {Allocation::table, Allocation::first_buffer, Allocation::second_buffer}) {
+        allocation_case(false, site);
+        allocation_case(true, site);
     }
     std::cout<<"RESULT passed="<<passed<<" failed="<<failed<<'\n';return failed?1:0;
 }

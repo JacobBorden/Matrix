@@ -14,7 +14,7 @@ python3 characterization/copy-assignment-failure-v1/run.py --output /absolute/ev
 
 The runner checks every pinned input hash, then builds Neuro C++17 and Bitmap
 C++20 separately in GCC Debug, Release with NDEBUG, and ASan+UBSan modes.
-Each of six executions must pass 382 active checks (2292 total). Sanitizer
+Each of six executions must pass 418 active checks (2508 total). Sanitizer
 findings stop the affected execution.
 Commands, compiler/platform identity, exit codes and full output are saved.
 
@@ -64,12 +64,35 @@ Five more checks cover armed self-assignment, including zero element work.
 Successful assignment to a distinct matrix may invalidate destination
 references.
 
-## Row buffer allocation failures (48 additional checks)
+## Allocation failures (84 additional checks)
 
-The fixture overrides array allocation and deallocation only for Value.
-It throws std::bad_alloc before allocating the first or second destination
-element buffer. The second failure comes after three elements have been
-constructed and copied. Each site runs through direct and staged assignment.
+Each of the three allocation sites runs through both direct and staged
+assignment. Each case has fourteen checks. A scoped probe counts global
+array allocations and releases during each single-threaded assignment.
+For these pins, only the outer MatrixRow array uses that path. Value arrays
+have their own allocation pair backed by scalar new and delete, so their
+counts stay separate. Both failure and retry require a single table
+allocation attempt and zero net change in table count.
+
+### Outer row table
+
+The probe throws std::bad_alloc on the first table allocation. No row buffer
+allocation or element operation may occur. The source must remain intact.
+Direct Neuro and both staged assignments must also preserve the destination,
+including its storage addresses. Direct Bitmap reports the new 2x3 shape
+and capacity of two rows, but still owns the old 3x2 storage. The fixture
+checks the table address, the first two buffer addresses, row sizes and
+capacities, and both original values in each visible row. It never
+reads the hidden third row or the missing third column. All five buffers
+and twelve elements remain live.
+The mismatch is a diagnostic finding. A shared implementation should keep
+the old metadata and storage together until the new copy succeeds.
+
+### Row buffers
+
+The Value allocator throws std::bad_alloc before allocating the first or
+second destination element buffer. The second failure comes after three
+elements have been constructed and copied.
 All four cases require propagation, the exact allocation and element operation
 counts, an intact source and the expected destination state. Buffer counts
 track storage separately from live elements, including through unwinding.
@@ -78,18 +101,20 @@ Direct Neuro assignment and both staged copies retain all five original
 buffers and twelve live elements. Direct Bitmap assignment loses the three
 old destination buffers. Only completed rows own elements, although the
 failed row reports size and capacity three. The test inspects only metadata
-for that row. Each retry must return the destination, copy independently
-and leave four buffers with twelve elements. Destruction must release all
-buffers and elements.
+for that row.
+
+For both table and row failures, each retry must return the destination,
+copy independently and leave four buffers with twelve elements. Destruction
+must release all buffers and elements.
 
 ## Limits
 
 This reference only exercises the proposed contract in separate legacy
 executables. It adds no production adapter or API. Coverage is limited
-to the selected row buffer failures and throw-before-mutation element faults.
-It does not qualify allocation of the outer row table, system-wide memory
-exhaustion, actual Pixel,
-throwing destructors, arbitrary element side effects, matrix resize, other shapes,
+to the selected table and row buffer failures and throw-before-mutation
+element faults. It does not qualify system-wide memory exhaustion, OpenMP
+execution, actual Pixel, throwing destructors, arbitrary element side effects,
+matrix resize, other shapes,
 Windows/MSVC, strict Neuro C++20, a versioned shared package or downstream use.
 No undefined invalid-row access is used as a compatibility requirement. A future
 repair must be checked against these diagnostic observations and a reviewed safe
