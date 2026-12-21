@@ -3,6 +3,7 @@
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 int passed=0,failed=0;
@@ -42,6 +43,57 @@ template<class T> void basic(const std::string& tag){
         }
     }
 }
+
+// Proposed adapter contract only. Keep the raw operators in the diagnostic probes.
+using IntMatrix = Matrix::Matrix<int>;
+
+void require_nonzero(int divisor) {
+    if (divisor == 0) throw std::runtime_error("Division by zero.");
+}
+
+IntMatrix checked_divide(const IntMatrix& source, const int& divisor) {
+    require_nonzero(divisor);
+    return source / divisor;
+}
+
+IntMatrix& checked_divide_assign(IntMatrix& source, const int& divisor) {
+    require_nonzero(divisor);
+    return source /= divisor;
+}
+
+void integer_zero_contract(IntMatrix source, size_t rows, size_t cols) {
+    const std::string tag = "checked int " + std::to_string(rows) + "x" + std::to_string(cols) + " ";
+    const bool populated = rows && cols;
+    auto matches = [&](const IntMatrix& m, int divisor) {
+        if (m.rows() != rows || m.cols() != cols) return false;
+        for (size_t i = 0; i < rows; ++i)
+            if (m[i].size() != cols) return false;
+        return !populated || values(m, divisor);
+    };
+    if ((populated && (rows != 2 || cols != 3)) || !matches(source, 1))
+        throw std::logic_error(tag + "invalid fixture");
+    const int* first = populated ? &source[0][0] : nullptr;
+    const int* second = populated ? &source[1][0] : nullptr;
+    auto preserved = [&] {
+        return matches(source, 1) &&
+               (!populated || (&source[0][0] == first && &source[1][0] == second));
+    };
+
+    check(rejects([&] { (void)checked_divide(source, 0); }), tag + "copy rejected");
+    check(preserved(), tag + "copy rejection preserved input");
+    auto quotient = checked_divide(source, -2);
+    const bool correct = matches(quotient, -2);
+    check(correct, tag + "copy retry");
+    if (correct && populated) quotient[0][0] = 99;
+    check(preserved(), tag + "copy independent");
+
+    check(rejects([&] { checked_divide_assign(source, 0); }), tag + "assignment rejected");
+    check(preserved(), tag + "assignment rejection preserved input");
+    auto& alias = checked_divide_assign(source, -2);
+    check(&alias == &source, tag + "assignment retry alias");
+    check(matches(source, -2), tag + "assignment retry");
+}
+
 int main(int argc,char** argv){
     if(argc==2){ // Diagnostic-only child. UBSan terminates Neuro before undefined division completes.
         auto m=input<int>();volatile int runtime_zero=0;const int zero=runtime_zero;
@@ -49,6 +101,10 @@ int main(int argc,char** argv){
         std::cout<<(rejected?"INTEGER_ZERO_REJECTED":"INTEGER_ZERO_NOT_REJECTED")<<'\n';return rejected?0:2;
     }
     basic<float>("float");basic<double>("double");basic<int>("int");
+    integer_zero_contract(input<int>(), 2, 3);
+    integer_zero_contract(IntMatrix(), 0, 0);
+    integer_zero_contract(IntMatrix(0, 3), 0, 3);
+    integer_zero_contract(IntMatrix(2, 0), 2, 0);
     Matrix::Matrix<int> empty;
 #ifdef NEURO
     check(!rejects([&]{auto x=empty/0;check(x.rows()==0&&x.cols()==0,"int empty_zero_shape");}),"int empty_zero_copy_bypasses_guard");
