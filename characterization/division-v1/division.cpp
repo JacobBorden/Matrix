@@ -94,6 +94,85 @@ void integer_zero_contract(IntMatrix source, size_t rows, size_t cols) {
     check(matches(source, -2), tag + "assignment retry");
 }
 
+// Proposed Bitmap adapter over the pinned Neuro operators. Keep Neuro's
+// element-type comparison intact for callers using the native interface.
+template<class T>
+T bitmap_divisor(T divisor) {
+    if (std::abs(divisor) < 1e-9)
+        throw std::runtime_error("Division by zero or near-zero scalar.");
+    return divisor;
+}
+
+template<class T, class Prepare>
+void floating_threshold_contract(const std::string& name, Prepare prepare, bool reject_at_limit) {
+    using M = Matrix::Matrix<T>;
+    const T limit = T(1e-9);
+    struct Boundary { const char* label; T magnitude; bool reject; };
+    const Boundary cases[] = {
+        {"below", std::nextafter(limit, T(0)), true},
+        {"at", limit, reject_at_limit},
+        {"above", std::nextafter(limit, std::numeric_limits<T>::infinity()), false},
+    };
+    struct Shape { size_t rows, cols; };
+    const Shape shapes[] = {{2, 3}, {0, 0}, {0, 3}, {2, 0}};
+    for (const auto shape : shapes) {
+        const size_t rows = shape.rows, cols = shape.cols;
+        const bool populated = rows && cols;
+        auto matches = [&](const M& m, T divisor) {
+            if (m.rows() != rows || m.cols() != cols) return false;
+            for (size_t r = 0; r < rows; ++r)
+                if (m[r].size() != cols) return false;
+            return !populated || (values(m, divisor) &&
+                   std::signbit(m[0][2]) == std::signbit(divisor));
+        };
+        for (const auto& boundary : cases) {
+            for (T sign : {T(1), T(-1)}) {
+                const T d = sign * boundary.magnitude;
+                const std::string tag = name + " " + std::to_string(rows) + "x" +
+                    std::to_string(cols) + (sign < 0 ? " negative " : " positive ") + boundary.label;
+                M source = populated ? input<T>() : M(rows, cols);
+                const M& original = source;
+                const T* first = populated ? &original[0][0] : nullptr;
+                const T* second = populated ? &original[1][0] : nullptr;
+                auto preserved = [&] {
+                    return matches(original, T(1)) && (!populated ||
+                           (&original[0][0] == first && &original[1][0] == second));
+                };
+
+                bool correct_copy = false;
+                const bool copy_rejected = rejects([&] {
+                    auto quotient = original / prepare(d);
+                    correct_copy = matches(quotient, d);
+                    if (correct_copy && populated) quotient[0][0] = T(99);
+                });
+                check(boundary.reject ? copy_rejected : !copy_rejected && correct_copy, tag + " copy");
+                check(preserved(), tag + " source unchanged");
+
+                M* result = nullptr;
+                const bool assign_rejected = rejects([&] { result = &(source /= prepare(d)); });
+                check(boundary.reject ? assign_rejected : !assign_rejected && result == &source,
+                      tag + " assignment");
+                check(boundary.reject ? preserved() : matches(source, d), tag + " assignment state");
+            }
+        }
+    }
+}
+
+void floating_thresholds() {
+    // The expected boundary table assumes the pinned binary32 rounding direction.
+    static_assert(static_cast<double>(float(1e-9)) < 1e-9);
+    auto native = [](auto d) { return d; };
+#ifdef NEURO
+    floating_threshold_contract<float>("Neuro float", native, false);
+    floating_threshold_contract<double>("Neuro double", native, false);
+    floating_threshold_contract<float>("Bitmap adapter float", bitmap_divisor<float>, true);
+    floating_threshold_contract<double>("Bitmap adapter double", bitmap_divisor<double>, false);
+#else
+    floating_threshold_contract<float>("Bitmap float", native, true);
+    floating_threshold_contract<double>("Bitmap double", native, false);
+#endif
+}
+
 int main(int argc,char** argv){
     if(argc==2){ // Diagnostic-only child. UBSan terminates Neuro before undefined division completes.
         auto m=input<int>();volatile int runtime_zero=0;const int zero=runtime_zero;
@@ -101,6 +180,7 @@ int main(int argc,char** argv){
         std::cout<<(rejected?"INTEGER_ZERO_REJECTED":"INTEGER_ZERO_NOT_REJECTED")<<'\n';return rejected?0:2;
     }
     basic<float>("float");basic<double>("double");basic<int>("int");
+    floating_thresholds();
     integer_zero_contract(input<int>(), 2, 3);
     integer_zero_contract(IntMatrix(), 0, 0);
     integer_zero_contract(IntMatrix(0, 3), 0, 3);

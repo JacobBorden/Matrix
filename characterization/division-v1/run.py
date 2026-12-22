@@ -11,7 +11,12 @@ for s in sources:
     owner='neuro' if s['repository']=='Neuro-Net-DLL' else 'bitmap'
     file=legacy/'legacy'/owner/s['path']
     if hashlib.sha256(file.read_bytes()).hexdigest()!=s['sha256']:sys.exit('Source hash mismatch: '+str(file))
-expected_checks = 71 + 4 * 8  # Legacy checks plus four shapes with guarded integer division.
+# Four checks per shape, precision, sign and boundary point. Neuro also
+# exercises the proposed Bitmap adapter against the same boundary table.
+threshold_checks = 4 * 4 * 2 * 2 * 3
+baseline = 71 + 4 * 8
+expected_checks = {'neuro': baseline + 2 * threshold_checks,
+                   'bitmap': baseline + threshold_checks}
 results=[]
 def run(label,cmd,tests=False):
     proc=subprocess.run(cmd,cwd=root.parents[1],capture_output=True,text=True,timeout=90,env={**os.environ,'OMP_NUM_THREADS':'2'})
@@ -49,7 +54,7 @@ summary=dict(probes=probes,sources=sources,results=results,expected_groups_per_e
 tests = [r for r in results if 'passed' in r]
 bad = any(r['exit_code'] != 0 for r in results)
 if len(tests) != summary['expected_executions'] or any(
-    r['passed'] != expected_checks or r['failed'] != 0 or r['stderr_bytes'] != 0 for r in tests
+    r['passed'] != expected_checks[r['label'].split('-')[0]] or r['failed'] != 0 or r['stderr_bytes'] != 0 for r in tests
 ):
     bad = True
 if len(probes)!=4 or not all(p['qualified'] for p in probes):bad=True
