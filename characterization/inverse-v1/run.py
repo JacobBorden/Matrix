@@ -11,6 +11,7 @@ for s in sources:
     owner='neuro' if s['repository']=='Neuro-Net-DLL' else 'bitmap'
     file=legacy/'legacy'/owner/s['path']
     if hashlib.sha256(file.read_bytes()).hexdigest()!=s['sha256']:sys.exit('Source hash mismatch: '+str(file))
+expected_checks = 49 + 16  # legacy and integer inverse contract
 results=[]
 def run(label,cmd,tests=False):
     proc=subprocess.run(cmd,cwd=root.parents[1],capture_output=True,text=True,timeout=90,env={**os.environ,'OMP_NUM_THREADS':'2'})
@@ -18,7 +19,7 @@ def run(label,cmd,tests=False):
     entry=dict(label=label,command=cmd,exit_code=proc.returncode,log=str(log))
     if tests:
         m=re.search(r'RESULT passed=(\d+) failed=(\d+)',proc.stdout)
-        entry.update(passed=int(m[1]) if m else 0,failed=int(m[2]) if m else None)
+        entry.update(stderr_empty=not proc.stderr,passed=int(m[1]) if m else 0,failed=int(m[2]) if m else None)
     results.append(entry);print(label,entry['exit_code'],entry.get('passed',''))
     return proc.returncode
 run('compiler',['g++','--version']);run('platform',['uname','-a'])
@@ -42,9 +43,9 @@ for owner,std,header in [('neuro','c++17','src/math/matrix.h'),('bitmap','c++20'
             qualified=(proc.returncode!=0 and 'runtime error: division by zero' in proc.stderr) if owner=='neuro' else (proc.returncode==0 and 'INTEGER_SINGULAR_REJECTED' in proc.stdout and not proc.stderr)
             probes.append(dict(owner=owner,command=[str(exe),op],exit_code=proc.returncode,expected_diagnostic_rejection=owner=='neuro',qualified=qualified,log=str(log)))
             print(owner,op,proc.returncode,'qualified',qualified)
-summary=dict(probes=probes,sources=sources,results=results,expected_groups_per_execution=49,expected_executions=6)
+summary=dict(probes=probes,sources=sources,results=results,expected_groups_per_execution=expected_checks,expected_executions=6)
 (out/'results.json').write_text(json.dumps(summary,indent=2)+'\n')
-bad=any(r['exit_code']!=0 or ('passed' in r and (r['passed']!=49 or r['failed']!=0)) for r in results)
+bad=any(r['exit_code']!=0 or ('passed' in r and (not r['stderr_empty'] or r['passed']!=expected_checks or r['failed']!=0)) for r in results)
 if sum('passed' in r for r in results)!=6:bad=True
 if len(probes)!=2 or not all(p['qualified'] for p in probes):bad=True
 sys.exit(1 if bad else 0)

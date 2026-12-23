@@ -1,6 +1,8 @@
 // Exactly one immutable legacy definition per executable.
 #include LEGACY_HEADER
+#include <array>
 #include <cmath>
+#include <stdexcept>
 #include <iostream>
 #include <limits>
 #include <string>
@@ -60,10 +62,73 @@ template<class T> void fixtures(const std::string& type){
         tiny[0][0]=-threshold;check(rejects<std::runtime_error>([&]{tiny.Inverse();})==exact_reject,type+" negative_threshold_contract");
     }
 }
+using IntMatrix = Matrix::Matrix<int>;
+
+// Fixture only. Bitmap is the native reference. Leave shape checks and
+// the empty result to Inverse(), and never invoke Neuro on a zero determinant.
+IntMatrix checked_inverse(const IntMatrix& input) {
+#ifdef NEURO
+    if (input.rows() != 0 && input.rows() == input.cols() && input.Determinant() == 0)
+        throw std::runtime_error("Singular integer matrix");
+#endif
+    return input.Inverse();
+}
+
+template<size_t N>
+void singular_retry(std::array<int, N*N> original, int repaired_corner,
+                    const std::array<int, N*N>& expected) {
+    const std::string tag = "int inverse " + std::to_string(N) + "x" + std::to_string(N) + " ";
+    IntMatrix input(N, N);
+    std::array<const int*, N> rows{};
+    for (size_t r = 0; r < N; ++r) {
+        for (size_t c = 0; c < N; ++c) input[r][c] = original[r*N+c];
+        rows[r] = &input[r][0];
+    }
+    auto preserved = [&] {
+        if (input.rows() != N || input.cols() != N) return false;
+        for (size_t r = 0; r < N; ++r)
+            if (input[r].size() != N || &input[r][0] != rows[r]) return false;
+        return values(input, original.data(), N, N);
+    };
+
+    check(rejects<std::runtime_error>([&] { (void)checked_inverse(input); }), tag + "rejected");
+    const bool intact = preserved();
+    check(intact, tag + "rejection preserved values and storage");
+    if (!intact) return;
+
+    // A single edit makes the determinant +1 or -1, so the inverse is exact.
+    original.back() = repaired_corner;
+    input[N-1][N-1] = repaired_corner;
+    auto result = checked_inverse(input);
+    const bool correct = values(result, expected.data(), N, N);
+    check(correct, tag + "retry");
+    if (correct) result[0][0] = 99;
+    check(correct && preserved(), tag + "independent retry result");
+}
+
+void integer_inverse_contract() {
+    singular_retry<1>({0}, 1, {1});
+    singular_retry<2>({1,2, 2,4}, 3, {-3,2, 2,-1});
+    singular_retry<3>({1,0,1, 0,1,1, 1,1,2}, 3, {2,1,-1, 1,2,-1, -1,-1,1});
+
+    const auto empty = checked_inverse(IntMatrix{});
+    check(empty.rows() == 0 && empty.cols() == 0, "int inverse empty");
+    check(rejects<std::invalid_argument>([] { (void)checked_inverse(IntMatrix(2,3)); }),
+          "int inverse wide");
+    check(rejects<std::invalid_argument>([] { (void)checked_inverse(IntMatrix(3,2)); }),
+          "int inverse tall");
+    IntMatrix diagonal(2,2);
+    diagonal[0][0] = 1;
+    diagonal[1][1] = 2;
+    const int zeros[] = {0,0,0,0};
+    check(values(checked_inverse(diagonal), zeros, 2, 2), "int inverse truncated reciprocal");
+}
+
 int main(int argc,char**){
     if(argc>1){Matrix::Matrix<int> singular(2,2);singular[0][0]=1;singular[0][1]=2;singular[1][0]=2;singular[1][1]=4;
         try{auto result=singular.Inverse();std::cout<<"UNEXPECTED_RETURN "<<result[0][0]<<'\n';return 2;}
         catch(const std::runtime_error&){std::cout<<"INTEGER_SINGULAR_REJECTED\n";return 0;}}
+    integer_inverse_contract();
     fixtures<float>("float");fixtures<double>("double");fixtures<int>("int");
     check(!close(std::numeric_limits<double>::quiet_NaN(),1.0),"checker_nan");
     check(!close(std::numeric_limits<double>::infinity(),1.0),"checker_positive_infinity");
