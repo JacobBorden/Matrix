@@ -124,11 +124,107 @@ void integer_inverse_contract() {
     check(values(checked_inverse(diagonal), zeros, 2, 2), "int inverse truncated reciprocal");
 }
 
+#ifdef NEURO
+// Test-only Bitmap policy over the pinned Neuro inverse. The shared core
+// should compare its existing determinant before taking the reciprocal.
+template<class T>
+Matrix::Matrix<T> bitmap_inverse(const Matrix::Matrix<T>& input) {
+    static_assert(std::is_floating_point_v<T>);
+    if (input.rows() && input.rows() == input.cols() &&
+        std::abs(input.Determinant()) < 1e-9)
+        throw std::runtime_error("Matrix is singular (or nearly singular) and cannot be inverted.");
+    return input.Inverse();
+}
+#endif
+
+template<size_t N, class T, class Invert>
+void inverse_boundary(const std::string& tag, Invert invert, bool reject, T det,
+                      const std::array<T, N*N>& original,
+                      const std::array<T, N*N>& adjugate) {
+    Matrix::Matrix<T> input(N, N);
+    std::array<const T*, N> rows{};
+    for (size_t r = 0; r < N; ++r) {
+        for (size_t c = 0; c < N; ++c) input[r][c] = original[r*N+c];
+        rows[r] = &input[r][0];
+    }
+
+    bool correct = false;
+    const bool rejected = rejects<std::runtime_error>([&] {
+        auto result = invert(input);
+        if (reject || result.rows() != N || result.cols() != N) return;
+        const T reciprocal = T(1) / det;
+        for (size_t r = 0; r < N; ++r) {
+            if (result[r].size() != N) return;
+            for (size_t c = 0; c < N; ++c)
+                if (result[r][c] != adjugate[r*N+c] * reciprocal) return;
+        }
+        result[0][0] = T(99);
+        correct = true;
+    });
+    const auto label = tag + " " + std::to_string(N) + "x" + std::to_string(N);
+    check(reject ? rejected : !rejected && correct, label + " inverse");
+
+    // The general absolute tolerance would mask a change from det/2 to zero.
+    bool intact = input.rows() == N && input.cols() == N;
+    for (size_t r = 0; intact && r < N; ++r) {
+        intact = input[r].size() == N && &input[r][0] == rows[r];
+        for (size_t c = 0; intact && c < N; ++c)
+            intact = input[r][c] == original[r*N+c];
+    }
+    check(intact, label + " input values and storage");
+}
+
+template<class T, class Invert>
+void floating_inverse_contract(const std::string& name, Invert invert, bool reject_at_limit) {
+    using M = Matrix::Matrix<T>;
+    const auto empty = invert(M{});
+    check(empty.rows() == 0 && empty.cols() == 0, name + " empty");
+    check(rejects<std::invalid_argument>([&] { (void)invert(M(2,3)); }), name + " wide");
+    check(rejects<std::invalid_argument>([&] { (void)invert(M(3,2)); }), name + " tall");
+
+    const T limit = T(1e-9);
+    struct Boundary { const char* label; T magnitude; bool reject; };
+    const Boundary cases[] = {
+        {"below", std::nextafter(limit, T(0)), true},
+        {"at", limit, reject_at_limit},
+        {"above", std::nextafter(limit, std::numeric_limits<T>::infinity()), false},
+    };
+    for (const auto& boundary : cases) {
+        for (T sign : {T(1), T(-1)}) {
+            const T d = sign * boundary.magnitude;
+            const T half = d / T(2);
+            const auto tag = name + (sign < 0 ? " negative " : " positive ") + boundary.label;
+            // Powers of two give determinant d exactly even when no entry is d.
+            inverse_boundary<1>(tag, invert, boundary.reject, d, {d}, {1});
+            inverse_boundary<2>(tag, invert, boundary.reject, d,
+                                {0,2, -half,3}, {3,-2, half,0});
+            inverse_boundary<3>(tag, invert, boundary.reject, d,
+                                {1,1,0, 0,0,2, 0,-half,3},
+                                {d,-3,2, 0,3,-2, 0,half,0});
+        }
+    }
+}
+
+void floating_inverse_thresholds() {
+    static_assert(static_cast<double>(float(1e-9)) < 1e-9);
+    auto native = [](const auto& input) { return input.Inverse(); };
+#ifdef NEURO
+    floating_inverse_contract<float>("Neuro float", native, false);
+    floating_inverse_contract<double>("Neuro double", native, false);
+    floating_inverse_contract<float>("Bitmap adapter float", bitmap_inverse<float>, true);
+    floating_inverse_contract<double>("Bitmap adapter double", bitmap_inverse<double>, false);
+#else
+    floating_inverse_contract<float>("Bitmap float", native, true);
+    floating_inverse_contract<double>("Bitmap double", native, false);
+#endif
+}
+
 int main(int argc,char**){
     if(argc>1){Matrix::Matrix<int> singular(2,2);singular[0][0]=1;singular[0][1]=2;singular[1][0]=2;singular[1][1]=4;
         try{auto result=singular.Inverse();std::cout<<"UNEXPECTED_RETURN "<<result[0][0]<<'\n';return 2;}
         catch(const std::runtime_error&){std::cout<<"INTEGER_SINGULAR_REJECTED\n";return 0;}}
     integer_inverse_contract();
+    floating_inverse_thresholds();
     fixtures<float>("float");fixtures<double>("double");fixtures<int>("int");
     check(!close(std::numeric_limits<double>::quiet_NaN(),1.0),"checker_nan");
     check(!close(std::numeric_limits<double>::infinity(),1.0),"checker_positive_infinity");
