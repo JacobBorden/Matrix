@@ -14,7 +14,10 @@ for s in sources:
 # Each floating policy checks two types, three shape controls per type
 # and two outcomes for each dimension, sign and boundary value.
 floating_checks = 2 * (3 + 2 * 3 * 2 * 3)
-expected_checks = {owner: 49 + 16 + policies * floating_checks
+# Four pivot cases, both signs. Each checks the native
+# determinant, inverse and storage. Neuro also tests the comparison alone.
+pivot_checks = {'neuro': 4 * 2 * 5, 'bitmap': 4 * 2 * 3}
+expected_checks = {owner: 49 + 16 + policies * floating_checks + pivot_checks[owner]
                    for owner, policies in [('neuro', 2), ('bitmap', 1)]}
 results=[]
 def run(label,cmd,expected=None):

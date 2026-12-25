@@ -125,10 +125,10 @@ void integer_inverse_contract() {
 }
 
 #ifdef NEURO
-// Test-only Bitmap policy over the pinned Neuro inverse. The shared core
-// should compare its existing determinant before taking the reciprocal.
+// Test-only comparison over the pinned Neuro inverse. At size four this
+// alone cannot reproduce Bitmap's pivoted determinant (see below).
 template<class T>
-Matrix::Matrix<T> bitmap_inverse(const Matrix::Matrix<T>& input) {
+Matrix::Matrix<T> bitmap_threshold_only(const Matrix::Matrix<T>& input) {
     static_assert(std::is_floating_point_v<T>);
     if (input.rows() && input.rows() == input.cols() &&
         std::abs(input.Determinant()) < 1e-9)
@@ -211,12 +211,59 @@ void floating_inverse_thresholds() {
 #ifdef NEURO
     floating_inverse_contract<float>("Neuro float", native, false);
     floating_inverse_contract<double>("Neuro double", native, false);
-    floating_inverse_contract<float>("Bitmap adapter float", bitmap_inverse<float>, true);
-    floating_inverse_contract<double>("Bitmap adapter double", bitmap_inverse<double>, false);
+    floating_inverse_contract<float>("Bitmap adapter float", bitmap_threshold_only<float>, true);
+    floating_inverse_contract<double>("Bitmap adapter double", bitmap_threshold_only<double>, false);
 #else
     floating_inverse_contract<float>("Bitmap float", native, true);
     floating_inverse_contract<double>("Bitmap double", native, false);
 #endif
+}
+
+// Swap the last two rows of diag(x,a,b,1). Neuro rounds -x*(a*b),
+// Bitmap swaps them back and rounds ((-x)*a)*b. The 3x3 minors still
+// use cofactors on both pins, even when the full determinant differs.
+template<class T>
+void pivot_boundary(const std::string& name, T magnitude, int a, int b,
+                    T cofactor, T pivoted) {
+    using M = Matrix::Matrix<T>;
+    for (T sign : {T(1), T(-1)}) {
+        const T x = -sign * magnitude;
+        const std::array<T,16> input = {x,0,0,0, 0,T(a),0,0, 0,0,0,1, 0,0,T(b),0};
+        const std::array<T,16> adjugate = {
+            -T(a*b),0,0,0, 0,-x*b,0,0, 0,0,0,-x*a, 0,0,sign*cofactor,0
+        };
+        const auto tag = name + (sign < 0 ? " negative" : " positive");
+        const bool bitmap_reject = pivoted < 1e-9;
+#ifdef NEURO
+        const T det = sign * cofactor;
+        const bool reject = cofactor < T(1e-9);
+        // Negative control. The comparison-only adapter gives the opposite
+        // decision from native Bitmap on every one of these inputs.
+        inverse_boundary<4>(tag + " comparison only", bitmap_threshold_only<T>,
+                            !bitmap_reject, det, input, adjugate);
+#else
+        const T det = sign * pivoted;
+        const bool reject = bitmap_reject;
+#endif
+        auto native = [&](const M& matrix) {
+            check(matrix.Determinant() == det, tag + " 4x4 determinant");
+            return matrix.Inverse();
+        };
+        inverse_boundary<4>(tag, native, reject, det, input, adjugate);
+    }
+}
+
+void pivoted_inverse_thresholds() {
+    // Fixed binary inputs and independently rounded determinant magnitudes.
+    // Each pair straddles Bitmap's strict comparison against double 1e-9.
+    static_assert(std::numeric_limits<float>::is_iec559 && std::numeric_limits<float>::digits == 24);
+    static_assert(std::numeric_limits<double>::is_iec559 && std::numeric_limits<double>::digits == 53);
+    constexpr float f = 0x1.12e0bep-30f, above = 0x1.12e0c0p-30f;
+    constexpr double d = 0x1.12e0be826d695p-30, below = 0x1.12e0be826d694p-30;
+    pivot_boundary("float 3x13", 0x1.c314eap-36f, 3, 13, f, above);
+    pivot_boundary("float 3x19", 0x1.34a286p-36f, 3, 19, above, f);
+    pivot_boundary("double 3x7", 0x1.a2dc9003b2e99p-35, 3, 7, below, d);
+    pivot_boundary("double 5x3", 0x1.2533fe68fd3d2p-34, 5, 3, d, below);
 }
 
 int main(int argc,char**){
@@ -225,6 +272,7 @@ int main(int argc,char**){
         catch(const std::runtime_error&){std::cout<<"INTEGER_SINGULAR_REJECTED\n";return 0;}}
     integer_inverse_contract();
     floating_inverse_thresholds();
+    pivoted_inverse_thresholds();
     fixtures<float>("float");fixtures<double>("double");fixtures<int>("int");
     check(!close(std::numeric_limits<double>::quiet_NaN(),1.0),"checker_nan");
     check(!close(std::numeric_limits<double>::infinity(),1.0),"checker_positive_infinity");
