@@ -2,16 +2,16 @@
 
 This fixture includes Bitmap's public header from revision
 `4df8a9cecdce77c9e0eb98b0b0897a0c473c0710` and instantiates its
-`Matrix::Matrix<Pixel>` in a Bitmap-only executable. The runner verifies the seven pinned
+`Matrix::Matrix<Pixel>` in a Bitmap-only executable. The runner verifies the ten pinned
 source inputs byte for byte against [sources.json](sources.json). It links the
-original bitmap and bitmap-file translation units alongside the fixture.
+original bitmap, bitmap-file and format translation units alongside the fixture.
 
 The fixture checks all four BGRA channels, including zero and 255. It verifies
 zero initialization, mutable aliases, independent const reads, checked bounds,
 independent row storage on copy, and row storage transfer on move. It also
 checks that a moved-from matrix can be reused, that growing or shrinking
 preserves the overlapping pixels, and that the fill overload initializes newly
-exposed pixels. The storage checks account for 21 of the 116 checks in each
+exposed pixels. The storage checks account for 21 of the 140 checks in each
 build, including in Release with NDEBUG.
 
 The conversion fixture uses asymmetric 2×3 images and three sentinel padding
@@ -92,9 +92,32 @@ The 3×3 resize checks every channel, including the four-pixel center average
 rounded to BGRA (105, 120, 72, 255). Intermediate 32-bit conversions keep
 matrix row order, so the fixture applies orientation only at input.
 
-This is a compatibility candidate for review in the characterization
-executable. Other on-disk layouts, tensor export orientation, Windows/MSVC
-and an extracted Matrix package require separate validation.
+### Top-down RGB tensor export
+
+The fixture converts each logical Pixel row to packed RGBA for the pinned
+`BmpTool::Bitmap` API. Passing BGRA storage directly would swap red and blue.
+The exporters consume the supplied rows in order. They omit alpha and apply
+the default normalization in float as `byte * (1.0f / 255.0f)` in [0, 1].
+For width W and height H, let i = row × W + column, starting at the top left.
+Channel c is 0 for red, 1 for green and 2 for blue.
+
+| Export | Shape | Flat index |
+| --- | --- | --- |
+| `exportPlanarFloat` | 3 × H × W | c × H × W + i |
+| `exportInterleavedFloat` | H × W × 3 | 3 × i + c |
+
+The four stride and orientation combinations share the same golden pixels.
+Each must produce all 18 floats for the 3-wide, 2-high input and all 27
+floats after the crop and bilinear resize in both layouts. Reversing the
+input rows must still export successfully, match the exact vertical flip
+in each layout and differ from the original. These 24 checks run in every
+build. The additional immutable inputs are `include/bitmap.hpp`,
+`src/format/bitmap.cpp` and `src/format/format_internal_helpers.hpp` from
+the same Bitmap revision. They keep the runner offline.
+
+The adapter is a fixture-only candidate for review. Other on-disk layouts,
+Neuro model input, Windows/MSVC and an extracted Matrix package still
+require separate validation.
 
 ```sh
 python3 characterization/pixel-v1/run.py --output /tmp/matrix-pixel

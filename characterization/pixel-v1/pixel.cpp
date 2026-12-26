@@ -1,3 +1,4 @@
+#include "bitmap.hpp"
 #include "bitmap/bitmap.h"
 #include "safe_math.hpp"
 
@@ -134,6 +135,77 @@ Image logical_24bit(const Bitmap::File& file, std::size_t stride, Orientation or
     return image;
 }
 
+// Pixel stores BGRA. The public tensor exporters consume packed RGB(A) in
+// the supplied row order, so pass the logical rows without a second flip.
+BmpTool::Bitmap tensor_input(const Image& image)
+{
+    BmpTool::Bitmap input{static_cast<std::uint32_t>(image.cols()),
+                          static_cast<std::uint32_t>(image.rows()), 32, {}};
+    input.data.reserve(4 * image.size());
+    for (std::size_t row = 0; row < image.rows(); ++row) {
+        for (std::size_t col = 0; col < image.cols(); ++col) {
+            const auto pixel = image.at(row, col);
+            input.data.insert(input.data.end(), {pixel.red, pixel.green, pixel.blue, pixel.alpha});
+        }
+    }
+    return input;
+}
+
+template <std::size_t Rows, std::size_t Cols>
+void check_tensor_exports(const Image& image, const Pixel (&expected)[Rows][Cols],
+                          const Image* flipped = nullptr)
+{
+    constexpr auto pixels = Rows * Cols;
+    using Tensor = std::array<float, 3 * pixels>;
+    Tensor chw{}, hwc{};
+    // Match the pin's float reciprocal multiplication, including its rounding.
+    constexpr float scale = 1.0f / 255.0f;
+    for (std::size_t row = 0; row < Rows; ++row) {
+        for (std::size_t col = 0; col < Cols; ++col) {
+            const auto pixel = expected[row][col];
+            const auto i = row * Cols + col;
+            chw[i] = hwc[3 * i] = pixel.red * scale;
+            chw[pixels + i] = hwc[3 * i + 1] = pixel.green * scale;
+            chw[2 * pixels + i] = hwc[3 * i + 2] = pixel.blue * scale;
+        }
+    }
+
+    const auto input = tensor_input(image);
+    const bool shape = input.w == Cols && input.h == Rows;
+    Tensor planar{}, interleaved{};
+    planar.fill(-1.0f);
+    interleaved.fill(-1.0f);
+    check(shape && BmpTool::exportPlanarFloat(input, planar) && planar == chw,
+          "planar RGB tensor matches the top-down CHW golden");
+    check(shape && BmpTool::exportInterleavedFloat(input, interleaved) && interleaved == hwc,
+          "interleaved RGB tensor matches the top-down HWC golden");
+
+    if (flipped) {
+        const auto reversed = tensor_input(*flipped);
+        const bool same_shape = reversed.w == Cols && reversed.h == Rows;
+        auto reversed_chw = chw;
+        auto reversed_hwc = hwc;
+        for (std::size_t row = 0; row < Rows / 2; ++row) {
+            const auto top = row * Cols;
+            const auto bottom = (Rows - 1 - row) * Cols;
+            std::swap_ranges(reversed_hwc.begin() + 3 * top, reversed_hwc.begin() + 3 * (top + Cols),
+                             reversed_hwc.begin() + 3 * bottom);
+            for (std::size_t channel = 0; channel < 3; ++channel) {
+                const auto plane = reversed_chw.begin() + channel * pixels;
+                std::swap_ranges(plane + top, plane + top + Cols, plane + bottom);
+            }
+        }
+        planar.fill(-1.0f);
+        interleaved.fill(-1.0f);
+        check(same_shape && BmpTool::exportPlanarFloat(reversed, planar)
+                  && planar != chw && planar == reversed_chw,
+              "valid reversed rows flip each RGB plane and fail the CHW golden");
+        check(same_shape && BmpTool::exportInterleavedFloat(reversed, interleaved)
+                  && interleaved != hwc && interleaved == reversed_hwc,
+              "valid reversed rows flip whole RGB rows and fail the HWC golden");
+    }
+}
+
 void check_logical_24bit(const Bitmap::File& file, std::size_t stride, Orientation orientation)
 {
     constexpr Pixel expected[][3]{
@@ -164,6 +236,8 @@ void check_logical_24bit(const Bitmap::File& file, std::size_t stride, Orientati
               && equal(flipped.at(0, 0), expected[1][0]) && equal(flipped.at(1, 0), expected[0][0]),
           "deliberate row reversal fails the logical pixel golden");
 
+    check_tensor_exports(logical, expected, &flipped);
+
     // The pinned 32-bit in-memory path preserves matrix row order. Normalize
     // once before the crop, without reinterpreting intermediate BMP heights.
     auto crop = CropImage(CreateBitmapFromMatrix(logical), 1, 0, 2, 2);
@@ -178,8 +252,10 @@ void check_logical_24bit(const Bitmap::File& file, std::size_t stride, Orientati
         {{167, 178, 62, 255}, {105, 120, 72, 255}, {42, 63, 83, 255}},
         {cropped[1][0], {158, 176, 57, 255}, cropped[1][1]},
     };
-    check(resize.IsValid() && matches(CreateMatrixFromBitmap(resize), resized),
+    const auto result = resize.IsValid() ? CreateMatrixFromBitmap(resize) : Image{};
+    check(resize.IsValid() && matches(result, resized),
           "bilinear resize preserves corners and rounds every interpolated channel");
+    check_tensor_exports(result, resized);
 }
 
 template <std::size_t Cols>
