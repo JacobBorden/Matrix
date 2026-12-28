@@ -21,9 +21,11 @@ def run(output, results, label, command):
     env = {**os.environ, "ASAN_OPTIONS": "detect_leaks=1:halt_on_error=1",
            "UBSAN_OPTIONS": "halt_on_error=1"}
     log = output / f"{label}.log"
+    # Instrumenting the Bitmap translation units can take over 90s on WSL.
+    timeout = 240 if label.endswith("-build") else 90
     try:
         completed = subprocess.run(
-            command, cwd=ROOT, capture_output=True, timeout=90, env=env
+            command, cwd=ROOT, capture_output=True, timeout=timeout, env=env
         )
         log.write_bytes(completed.stdout + completed.stderr)
         result = dict(label=label, command=command, exit_code=completed.returncode,
