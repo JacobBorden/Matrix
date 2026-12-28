@@ -10,6 +10,7 @@
 #include <iterator>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -404,6 +405,68 @@ void check_bitmap_conversion()
           "32-bit round trip preserves every channel and leaves source pixels intact");
 }
 
+// Only synthetic grayscale is projected to one plane. No RGB-to-gray policy
+// is implied. The discarded left column makes an incorrect crop observable.
+bool export_gray_fixture(const std::string& path, Orientation orientation, bool reverse)
+{
+    constexpr std::array<std::uint8_t, 9> top{251, 251, 251, 0, 0, 0, 56, 56, 56};
+    constexpr std::array<std::uint8_t, 9> bottom{3, 3, 3, 168, 168, 168, 224, 224, 224};
+    const bool top_down = orientation == Orientation::top_down;
+    const auto rows = top_down != reverse ? std::array{top, bottom} : std::array{bottom, top};
+    Bitmap::File source;
+    source.bitmapInfoHeader.biSize = 40;
+    source.bitmapInfoHeader.biWidth = 3;
+    source.bitmapInfoHeader.biHeight = top_down ? -2 : 2;
+    source.bitmapInfoHeader.biPlanes = 1;
+    source.bitmapInfoHeader.biBitCount = 24;
+    for (const auto& row : rows) {
+        source.bitmapData.insert(source.bitmapData.end(), row.begin(), row.end());
+    }
+    source.SetValid();
+
+    Bitmap::File reopened;
+    const auto physical = source.bitmapData;
+    if (!source.SaveAs(path) || !reopened.Open(path) || !reopened.IsValid()
+        || reopened.bitmapData != physical) {
+        return false;
+    }
+    const auto logical = logical_24bit(reopened, 9, orientation);
+    if (logical.rows() != 2 || logical.cols() != 3 || reopened.bitmapData != physical) {
+        return false;
+    }
+    auto crop = CropImage(CreateBitmapFromMatrix(logical), 1, 0, 2, 2);
+    if (!crop.IsValid()) {
+        return false;
+    }
+    auto resized = ResizeBilinearImage(crop, 28, 28);
+    if (!resized.IsValid()) {
+        return false;
+    }
+    const auto input = tensor_input(CreateMatrixFromBitmap(resized));
+    constexpr std::size_t pixels = 28 * 28;
+    std::array<float, 3 * pixels> planar{}, interleaved{};
+    planar.fill(-1.0f);
+    interleaved.fill(-2.0f);
+    if (input.w != 28 || input.h != 28 || !BmpTool::exportPlanarFloat(input, planar)
+        || !BmpTool::exportInterleavedFloat(input, interleaved)) {
+        return false;
+    }
+    for (std::size_t i = 0; i < pixels; ++i) {
+        for (std::size_t channel = 0; channel < 3; ++channel) {
+            if (planar[channel * pixels + i] != planar[i]
+                || interleaved[3 * i + channel] != planar[i]) {
+                return false;
+            }
+        }
+    }
+
+    // Native floats only cross between two executables on the same host.
+    std::ofstream output(path + ".f32", std::ios::binary);
+    output.write(reinterpret_cast<const char*>(planar.data()), pixels * sizeof(float));
+    output.close();
+    return output.good();
+}
+
 void check_bitmap_24bit_file(const char* path, bool top_down)
 {
     // SaveAs takes tightly packed pixels in physical row order.
@@ -623,8 +686,8 @@ void check_copy(Image& copy, Image& source)
 
 int main(int argc, char* argv[])
 {
-    if (argc != 5) {
-        std::cerr << "Expected paths for top-down and bottom-up 24-bit, 32-bit, and aligned 24-bit BMP fixtures\n";
+    if (argc != 8) {
+        std::cerr << "Expected four color and three grayscale BMP paths\n";
         return 2;
     }
 
@@ -694,6 +757,13 @@ int main(int argc, char* argv[])
     check_bitmap_24bit_file(argv[2], false);
     check_bitmap_32bit_file(argv[3]);
     check_bitmap_aligned_24bit_file(argv[4]);
+
+    check(export_gray_fixture(argv[5], Orientation::top_down, false),
+          "top-down grayscale BMP exports one common RGB plane");
+    check(export_gray_fixture(argv[6], Orientation::bottom_up, false),
+          "bottom-up grayscale BMP exports one common RGB plane");
+    check(export_gray_fixture(argv[7], Orientation::top_down, true),
+          "reversed grayscale BMP still exports one common RGB plane");
 
     std::cout << "RESULT passed=" << passed << " failed=" << failed << '\n';
     return failed != 0;

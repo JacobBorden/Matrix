@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the pinned Bitmap Pixel fixture in three isolated executables."""
+"""Check Bitmap pixels and isolated Neuro input in three build modes."""
 
 import argparse
 import hashlib
@@ -11,8 +11,10 @@ import subprocess
 
 SLICE = Path(__file__).resolve().parent
 ROOT = SLICE.parents[1]
-LEGACY = SLICE.parent / "multiplication-v1" / "legacy" / "bitmap"
-EXPECTED_CHECKS = 140
+PINS = SLICE.parent / "multiplication-v1"
+LEGACY = PINS / "legacy" / "bitmap"
+NEURO = PINS / "legacy" / "neuro"
+EXPECTED_CHECKS = {"bitmap": 143, "neuro": 3}
 
 
 def run(output, results, label, command):
@@ -49,6 +51,16 @@ def main():
         if hashlib.sha256((LEGACY / path).read_bytes()).hexdigest() != expected:
             raise SystemExit(f"Source hash mismatch: {path}")
 
+    neuro_sources = [entry for entry in json.loads((PINS / "sources.json").read_text())
+                     if entry["repository"] == "Neuro-Net-DLL" and entry["path"].startswith("src/")]
+    required = {"src/math/matrix.h", "src/utilities/logger.h", "src/utilities/timer.h"}
+    if {entry["path"] for entry in neuro_sources} != required:
+        raise SystemExit("Unexpected Neuro source set")
+    for entry in neuro_sources:
+        path = NEURO / entry["path"]
+        if hashlib.sha256(path.read_bytes()).hexdigest() != entry["sha256"]:
+            raise SystemExit(f"Source hash mismatch: {path}")
+
     results = []
     run(output, results, "compiler", ["g++", "--version"])
     run(output, results, "platform", ["uname", "-a"])
@@ -65,20 +77,34 @@ def main():
                    str(SLICE / "pixel.cpp"), str(LEGACY / "src/format/bitmap.cpp"),
                    str(LEGACY / "src/bitmap/bitmap.cpp"),
                    str(LEGACY / "src/bitmapfile/bitmap_file.cpp"), "-o", str(executable)]
-        if run(output, results, f"bitmap-{mode}-build", command) == 0:
-            fixtures = [output / f"bitmap-{mode}-{layout}.bmp"
-                        for layout in ("24bit-top-down", "24bit-bottom-up", "32bit", "24bit-aligned")]
-            run(output, results, f"bitmap-{mode}-tests",
-                [str(executable), *(str(fixture) for fixture in fixtures)])
+        if run(output, results, f"bitmap-{mode}-build", command):
+            continue
+        fixtures = [output / f"bitmap-{mode}-{layout}.bmp"
+                    for layout in ("24bit-top-down", "24bit-bottom-up", "32bit", "24bit-aligned")]
+        gray = [output / f"gray-{mode}-{layout}.bmp"
+                for layout in ("top-down", "bottom-up", "reversed")]
+        if run(output, results, f"bitmap-{mode}-tests",
+               [str(executable), *map(str, fixtures + gray)]):
+            continue
 
-    evidence = dict(sources=sources, expected_checks=EXPECTED_CHECKS, results=results)
+        # Cross the legacy definition boundary with data only.
+        reader = output / f"neuro-{mode}"
+        command = ["g++", "-std=c++17", "-Wall", "-Wextra", "-Wno-unknown-pragmas",
+                   *flags, "-I", str(NEURO / "src"), str(SLICE / "neuro_input.cpp"),
+                   "-o", str(reader)]
+        if run(output, results, f"neuro-{mode}-build", command) == 0:
+            run(output, results, f"neuro-{mode}-tests",
+                [str(reader), *(f"{path}.f32" for path in gray)])
+
+    evidence = dict(sources=sources, neuro_sources=neuro_sources,
+                    expected_checks=EXPECTED_CHECKS, results=results)
     (output / "results.json").write_text(json.dumps(evidence, indent=2) + "\n")
     tests = [result for result in results if "passed" in result]
     return int(
         any(result["exit_code"] != 0 for result in results)
-        or len(tests) != len(modes)
+        or len(tests) != len(modes) * len(EXPECTED_CHECKS)
         or any((result["passed"], result["failed"], result["stderr_bytes"])
-               != (EXPECTED_CHECKS, 0, 0) for result in tests)
+               != (EXPECTED_CHECKS[result["label"].split("-")[0]], 0, 0) for result in tests)
     )
 
 

@@ -11,7 +11,7 @@ zero initialization, mutable aliases, independent const reads, checked bounds,
 independent row storage on copy, and row storage transfer on move. It also
 checks that a moved-from matrix can be reused, that growing or shrinking
 preserves the overlapping pixels, and that the fill overload initializes newly
-exposed pixels. The storage checks account for 21 of the 140 checks in each
+exposed pixels. The storage checks account for 21 of the 143 Bitmap checks in each
 build, including in Release with NDEBUG.
 
 The conversion fixture uses asymmetric 2×3 images and three sentinel padding
@@ -115,9 +115,31 @@ build. The additional immutable inputs are `include/bitmap.hpp`,
 `src/format/bitmap.cpp` and `src/format/format_internal_helpers.hpp` from
 the same Bitmap revision. They keep the runner offline.
 
-The adapter is a fixture-only candidate for review. Other on-disk layouts,
-Neuro model input, Windows/MSVC and an extracted Matrix package still
-require separate validation.
+### Grayscale input to the pinned Neuro matrix
+
+A synthetic 3×2 grayscale BMP has logical rows (251, 0, 56) and (3, 168, 224).
+The Bitmap executable saves and reopens top-down and bottom-up versions,
+checks packed physical bytes, then normalizes orientation once. A third file
+has reversed rows with a top-down header. The crop at (1, 0) removes the
+first column and bilinear resize produces 28×28 pixels. Both exporters must
+agree across all three identical channels before the fixture writes one plane
+of 784 native floats. This same-host test format makes no choice about how
+to convert color images to grayscale.
+
+A separate C++17 executable uses only Neuro's Matrix and utility headers
+from `87ee5b2e65fe0a7bb4d1cab1de8feda64b07832c`, verified against the
+[multiplication manifest](../multiplication-v1/sources.json). It requires
+exactly 784 values in [0, 1] and fills a 1×784 float matrix in row-major
+order. For a zero-based coordinate i, define r(i) = clamp(2i − 13, 0, 28).
+The half-pixel sampling position for a 2-to-28 resize is r(i)/28 after
+clamping. The cropped corners form a plane, so the expected byte at (x, y)
+is exactly 2r(x) + 6r(y). Each matrix entry at column 28y + x must equal
+that integer times the float reciprocal of 255. The reversal control must
+match the result for 27 − y and fail the ordinary golden.
+
+Each mode runs 143 Bitmap checks and three Neuro checks in separate processes.
+This tests the legacy matrix input only. Model inference, Windows/MSVC and
+the extracted package still require separate validation.
 
 ```sh
 python3 characterization/pixel-v1/run.py --output /tmp/matrix-pixel
