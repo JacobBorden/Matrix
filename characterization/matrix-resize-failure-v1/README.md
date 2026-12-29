@@ -14,13 +14,13 @@ python3 characterization/matrix-resize-failure-v1/run.py --output /absolute/evid
 The runner verifies all pinned input hashes, then builds separate Neuro C++17
 and Bitmap C++20 executables in GCC Debug, Release with NDEBUG, and ASan+UBSan.
 Checks remain active in Release. Sanitizer findings stop the affected run.
-Each Neuro execution requires 1081 checks and each Bitmap execution requires
-1659, for 8220 checks across six executions.
+Each Neuro execution requires 1515 checks and each Bitmap execution requires
+2093, for 10824 checks across six executions.
 Exact commands, compiler/platform, exit codes and complete logs are saved.
 
-## Direct legacy resize
+## Direct legacy growth
 
-Each direct row or element failure case checks 19 predicates. Each executable
+Each direct growth row or element failure case checks 19 predicates. Each executable
 also checks that no elements remain live at the end.
 A nonnumeric throwing Value starts in an asymmetric 2x3 matrix and attempts
 resize(3,5). A literal independent operation schedule identifies every selected
@@ -69,7 +69,7 @@ nine default values and fifteen live elements. Scope exit must destroy all of
 them. Neuro reports capacity in bytes. Bitmap reports row count for the matrix
 and element count for each row. Successful growth may invalidate references.
 
-## Row buffer allocation failures
+## Row buffer allocation failures during growth
 
 The fixture's `Value::operator new[]` injects `std::bad_alloc` for element
 buffers. Each case checks the failed attempt number and the constructor
@@ -87,7 +87,7 @@ exactly the scheduled number of allocations and keep three buffers. This
 also detects an allocation added after the last scheduled failure. No
 buffers may remain after destruction.
 
-## Outer row table allocation failures
+## Outer row table allocation failures during growth
 
 Both pins allocate the new row table before moving any rows. Direct growth
 therefore preserves both original rows if this allocation fails. The data
@@ -113,9 +113,33 @@ allocation and deallocation directly, so element buffers bypass the probe.
 Only the row tables use global array allocation in these pinned operations.
 Recheck that assumption if the implementations or toolchain change.
 
-Scope is this exact growth shape and throw-before-mutation Value, with no OpenMP
+## Shrink from 2x3 to 1x2
+
+Shrinking can still allocate and throw. Both pins move row 0 into a new
+table, allocate a two-element buffer, default-construct both elements and
+copy the first two values. Row 1 stays in the old table until commit.
+
+* A direct table allocation failure leaves the entire matrix intact.
+  Retrying must yield the original prefix (17, 24).
+* At any of the five later faults (one buffer, two constructions, two
+  assignments), direct resize still reports 2x3 but row 0 is empty.
+  Row 1 retains its address, capacity and all three values. Retrying
+  discards that row and yields (0, 0). This data loss is a legacy
+  observation. The shared implementation should preserve both rows on failure.
+* Staging adds the same fourteen copy sites and second table as for growth.
+  At all 21 staged faults the caller must retain both original buffers,
+  values, capacities and table. Retrying must leave only (17, 24) in one
+  buffer, with two live elements. Scope exit must release both elements
+  and the buffer.
+
+Each pin adds 434 checks per build. Five direct row faults run 19 checks
+each, 19 staged row faults run 15 each and three table faults run 18 each.
+
+## Limits
+
+Scope covers these two shapes and a throw-before-mutation Value, with no OpenMP
 execution. It does not qualify actual Pixel, general memory exhaustion,
-shrink/equal-size/zero matrix cases, arbitrary element side effects,
+equal-size or zero matrix cases, arbitrary element side effects,
 throwing destructors, Windows/MSVC,
 strict Neuro C++20, full characterization, extraction, a package version or
 consumer migration. Existing normal-storage and row-resize evidence retains its

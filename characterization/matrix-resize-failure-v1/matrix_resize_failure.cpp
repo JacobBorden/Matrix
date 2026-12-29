@@ -71,7 +71,14 @@ void check(bool ok,const std::string& s) {
 }
 using M=Matrix::Matrix<Value>;
 int sentinel(size_t r,size_t c) { return int(17+31*r+7*c); }
-// Independent operation schedule for this specific 2x3 -> 3x5 resize.
+// Both cases start at 2x3. The operation schedules below are specific
+// to these two targets and independent of the legacy implementations.
+struct Target {
+    size_t rows, cols;
+    const char* label;
+};
+constexpr Target growth{3, 5, "growth "};
+constexpr Target shrink{1, 2, "shrink "};
 enum class Op { table, buffer, constructor, assignment };
 struct Event {
     Op op;
@@ -105,7 +112,7 @@ struct Event {
     }
 };
 
-std::vector<Event> schedule(bool staged) {
+std::vector<Event> schedule(Target target, bool staged) {
     std::vector<Event> events;
     int buffers = 0, ctors = 0, assigns = 0;
     auto row_buffer = [&](int row, int constructions, int assignments) {
@@ -118,6 +125,11 @@ std::vector<Event> schedule(bool staged) {
     if (staged) {
         row_buffer(0, 3, 3);
         row_buffer(1, 3, 3);
+    }
+    if (target.rows == shrink.rows) {
+        // Only row 0 is moved, then shortened. Row 1 is never resized.
+        row_buffer(0, 2, 2);
+        return events;
     }
 #ifdef NEURO
     row_buffer(0, 5, 3);
@@ -133,14 +145,16 @@ std::vector<Event> schedule(bool staged) {
     return events;
 }
 
-void direct_case(const Event& event, int expected_buffers) {
+bool has_shape(M& matrix, size_t rows, size_t cols);
+
+void direct_case(Target target, const Event& event, int expected_buffers) {
     Value::reset();
-    const std::string label = event.label();
+    const std::string label = std::string(target.label) + "direct " + event.label();
     {
         M matrix(2,3);
         for(size_t r=0;r<2;++r)for(size_t c=0;c<3;++c)matrix[r][c].value=sentinel(r,c);
         auto* second_row_address=&matrix[1][0];const auto capacity=matrix.capacity();
-        const bool exact = event.inject([&] { matrix.resize(3, 5); });
+        const bool exact = event.inject([&] { matrix.resize(target.rows, target.cols); });
         check(exact, label + " exact_exception");
         check(Value::constructors == event.ctors, label + " exact_constructor_count");
         check(Value::assignments == event.assigns, label + " exact_assignment_count");
@@ -150,7 +164,9 @@ void direct_case(const Event& event, int expected_buffers) {
 #ifdef NEURO
         const bool survives=event.row==0;
 #else
-        const bool survives=false;
+        // Bitmap moves all retained rows up front, but leaves discarded
+        // rows in the original table until the new table commits.
+        const bool survives = target.rows == shrink.rows;
 #endif
         check(matrix[0].size()==0&&matrix[0].capacity()==0,label+" first_row_moved_out");
         check(matrix[1].size()==size_t(survives?3:0),label+" second_row_size");
@@ -174,22 +190,21 @@ void direct_case(const Event& event, int expected_buffers) {
         check(identity,label+" surviving_storage_identity");
         check(Value::live==(survives?3:0),label+" temporary_and_moved_storage_destroyed");
         check(Value::buffers == (survives ? 1 : 0), label + " surviving_buffers");
-        matrix.resize(3,5);
-        bool shape=matrix.rows()==3&&matrix.cols()==5&&matrix.size()==15;
-        bool retry_values=true;
-        for(size_t r=0;r<3;++r) {
-            shape=shape&&matrix[r].size()==5;
-            if(matrix[r].size()!=5) { retry_values=false;continue; }
-            for(size_t c=0;c<5;++c) {
-                const int expected=survives&&r==1&&c<3?sentinel(r,c):0;
-                retry_values=retry_values&&matrix[r][c].value==expected;
+        matrix.resize(target.rows, target.cols);
+        const bool shape = has_shape(matrix, target.rows, target.cols);
+        bool retry_values = shape;
+        for (size_t r = 0; shape && r < target.rows; ++r) {
+            for (size_t c = 0; c < target.cols; ++c) {
+                // A surviving row 1 is discarded on a successful shrink.
+                const int expected = survives && r == 1 && c < 3 ? sentinel(r,c) : 0;
+                retry_values = retry_values && matrix[r][c].value == expected;
             }
         }
-        check(shape,label+" retry_restores_consistent_shape");
-        check(retry_values,label+" retry_preserves_only_surviving_values");
-        check(Value::live==15,label+" retry_live_balance");
+        check(shape, label + " retry_restores_consistent_shape");
+        check(retry_values, label + " retry_preserves_only_surviving_values");
+        check(Value::live == int(target.rows * target.cols), label + " retry_live_balance");
         check(Value::attempts == expected_buffers, label + " retry_allocation_count");
-        check(Value::buffers == 3, label + " retry_buffers");
+        check(Value::buffers == int(target.rows), label + " retry_buffers");
     }
     check(Value::buffers == 0, label + " final_buffer_balance");
     check(Value::live==0,label+" final_destructor_balance");
@@ -230,8 +245,8 @@ bool has_values(M& matrix) {
 }
 
 // Table allocation precedes any row moves, even on the direct path.
-void preservation_case(const Event& event, int expected_buffers, bool staged) {
-    const std::string label = (staged ? "staged " : "direct ") + event.label();
+void preservation_case(Target target, const Event& event, int expected_buffers, bool staged) {
+    const std::string label = std::string(target.label) + (staged ? "staged " : "direct ") + event.label();
     {
         M matrix(2, 3);
         for (size_t r = 0; r < 2; ++r)
@@ -240,15 +255,15 @@ void preservation_case(const Event& event, int expected_buffers, bool staged) {
         auto* first = &matrix[0][0];
         auto* second = &matrix[1][0];
 
-        auto grow = [&] {
-            if (staged) staged_resize(matrix, 3, 5);
-            else matrix.resize(3, 5);
+        auto resize = [&] {
+            if (staged) staged_resize(matrix, target.rows, target.cols);
+            else matrix.resize(target.rows, target.cols);
         };
         bool exact;
         int table_balance;
         {
             TableProbe probe(event.table);
-            exact = event.inject(grow);
+            exact = event.inject(resize);
             table_balance = probe.balance;
         }
         if (event.op == Op::table)
@@ -270,7 +285,7 @@ void preservation_case(const Event& event, int expected_buffers, bool staged) {
         int table_attempts;
         {
             TableProbe probe(0);
-            if (intact) grow();
+            if (intact) resize();
             table_attempts = probe.attempts;
             table_balance = probe.balance;
         }
@@ -278,29 +293,33 @@ void preservation_case(const Event& event, int expected_buffers, bool staged) {
             check(table_attempts == (staged ? 2 : 1), label + " retry_table_count");
             check(table_balance == 0, label + " retry_table_replaced");
         }
-        const bool grown = intact && has_shape(matrix, 3, 5);
-        check(grown, label + " retry_shape_and_capacities");
-        check(grown && has_values(matrix), label + " retry_prefix_and_defaults");
-        check(Value::live == 15, label + " retry_live_balance");
+        const bool resized = intact && has_shape(matrix, target.rows, target.cols);
+        check(resized, label + " retry_shape_and_capacities");
+        check(resized && has_values(matrix), label + " retry_prefix_and_defaults");
+        check(Value::live == int(target.rows * target.cols), label + " retry_live_balance");
         check(Value::attempts == expected_buffers, label + " retry_allocation_count");
-        check(Value::buffers == 3, label + " retry_buffers");
+        check(Value::buffers == int(target.rows), label + " retry_buffers");
     }
     check(Value::buffers == 0, label + " final_buffer_balance");
     check(Value::live == 0, label + " final_destructor_balance");
 }
 
-int main() {
-    const auto direct = schedule(false);
-    const auto staged = schedule(true);
-    for (const auto& event : direct) direct_case(event, direct.back().buffers);
-    for (const auto& event : staged) preservation_case(event, staged.back().buffers, true);
-    // Direct growth and the staging copy each start with a table. Staged
-    // growth reaches the next table only after copying both three-value rows.
+void exercise(Target target) {
+    const auto direct = schedule(target, false);
+    const auto staged = schedule(target, true);
+    for (const auto& event : direct) direct_case(target, event, direct.back().buffers);
+    for (const auto& event : staged) preservation_case(target, event, staged.back().buffers, true);
+    // Staged resize reaches the second table after copying both original rows.
     const Event first_table{Op::table, -1, 0, 0, 0, 1};
     const Event second_table{Op::table, -1, 2, 6, 6, 2};
-    preservation_case(first_table, direct.back().buffers, false);
-    preservation_case(first_table, staged.back().buffers, true);
-    preservation_case(second_table, staged.back().buffers, true);
+    preservation_case(target, first_table, direct.back().buffers, false);
+    preservation_case(target, first_table, staged.back().buffers, true);
+    preservation_case(target, second_table, staged.back().buffers, true);
+}
+
+int main() {
+    exercise(growth);
+    exercise(shrink);
     check(Value::live==0,"all_cases_destroyed");
     std::cout<<"RESULT passed="<<passed<<" failed="<<failed<<'\n';return failed?1:0;
 }
