@@ -14,8 +14,8 @@ python3 characterization/matrix-resize-failure-v1/run.py --output /absolute/evid
 The runner verifies all pinned input hashes, then builds separate Neuro C++17
 and Bitmap C++20 executables in GCC Debug, Release with NDEBUG, and ASan+UBSan.
 Checks remain active in Release. Sanitizer findings stop the affected run.
-Each Neuro execution requires 1515 checks and each Bitmap execution requires
-2093, for 10824 checks across six executions.
+Each Neuro execution requires 1544 checks and each Bitmap execution requires
+2388, for 11796 checks across six executions.
 Exact commands, compiler/platform, exit codes and complete logs are saved.
 
 ## Direct legacy growth
@@ -135,11 +135,37 @@ copy the first two values. Row 1 stays in the old table until commit.
 Each pin adds 434 checks per build. Five direct row faults run 19 checks
 each, 19 staged row faults run 15 each and three table faults run 18 each.
 
+## Resize from 2x3 to 2x3
+
+A request for the current dimensions can throw. Both pins allocate a new row
+table. Failure at that allocation leaves the original table, buffers and values
+intact. On retry, Neuro transfers the existing buffers without allocating any
+element storage. Bitmap allocates two new buffers and copies all six values.
+
+Bitmap moves both rows before rebuilding either one. At each of the two
+buffer allocations, six default constructions and six assignments, a fault
+leaves both original rows empty even though the matrix still reports 2x3.
+A direct retry restores the dimensions with six zeros. This data loss is a
+legacy observation and should not become part of the shared contract.
+
+The fixture proposes an allocation-free no-op for a nonempty matrix that
+already has the requested dimensions and matching row widths. Checking the
+widths takes one pass over the rows. With the first table allocation, buffer
+allocation, default construction and assignment all armed to throw, the call
+must succeed without reaching any of them. It must preserve the table,
+both buffers, capacities and six sentinel values. A control shortens only
+the last row to two elements, leaving the outer dimensions unchanged. The
+staged path must then restore that row, retaining the five remaining values
+and defaulting only the missing element.
+
+Each pin adds 18 direct table checks and 11 adapter checks per build.
+Bitmap adds another 14 direct faults with 19 checks each.
+
 ## Limits
 
-Scope covers these two shapes and a throw-before-mutation Value, with no OpenMP
+Scope covers these three targets and a throw-before-mutation Value, with no OpenMP
 execution. It does not qualify actual Pixel, general memory exhaustion,
-equal-size or zero matrix cases, arbitrary element side effects,
+zero matrix cases, arbitrary element side effects,
 throwing destructors, Windows/MSVC,
 strict Neuro C++20, full characterization, extraction, a package version or
 consumer migration. Existing normal-storage and row-resize evidence retains its

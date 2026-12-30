@@ -71,14 +71,14 @@ void check(bool ok,const std::string& s) {
 }
 using M=Matrix::Matrix<Value>;
 int sentinel(size_t r,size_t c) { return int(17+31*r+7*c); }
-// Both cases start at 2x3. The operation schedules below are specific
-// to these two targets and independent of the legacy implementations.
+// All cases start at 2x3. The operation schedules are independent of the pins.
 struct Target {
     size_t rows, cols;
     const char* label;
 };
 constexpr Target growth{3, 5, "growth "};
 constexpr Target shrink{1, 2, "shrink "};
+constexpr Target equal_size{2, 3, "equal "};
 enum class Op { table, buffer, constructor, assignment };
 struct Event {
     Op op;
@@ -122,6 +122,16 @@ std::vector<Event> schedule(Target target, bool staged) {
         for (int i = 0; i < assignments; ++i)
             events.push_back({Op::assignment, row, buffers, ctors, ++assigns});
     };
+    if (target.rows == equal_size.rows) {
+#ifndef NEURO
+        // Bitmap rebuilds both moved rows even when the width matches.
+        if (!staged) {
+            row_buffer(0, 3, 3);
+            row_buffer(1, 3, 3);
+        }
+#endif
+        return events;
+    }
     if (staged) {
         row_buffer(0, 3, 3);
         row_buffer(1, 3, 3);
@@ -213,6 +223,13 @@ void direct_case(Target target, const Event& event, int expected_buffers) {
 // stays untouched until both potentially throwing operations have finished.
 void staged_resize(M& matrix, size_t rows, size_t cols) {
     static_assert(std::is_nothrow_move_assignable_v<M>);
+    // Matrix dimensions can outlive the contents of moved-out rows.
+    // Skip staging only for an already rectangular, nonempty matrix.
+    if (rows && cols && matrix.rows() == rows && matrix.cols() == cols) {
+        size_t r = 0;
+        while (r < rows && matrix[r].size() == cols) ++r;
+        if (r == rows) return;
+    }
     M next(matrix);
     next.resize(rows, cols);
     matrix = std::move(next);
@@ -304,6 +321,65 @@ void preservation_case(Target target, const Event& event, int expected_buffers, 
     check(Value::live == 0, label + " final_destructor_balance");
 }
 
+void exercise_equal_size() {
+    const Event first_table{Op::table, -1, 0, 0, 0, 1};
+    const auto direct = schedule(equal_size, false);
+    const int buffers = direct.empty() ? 0 : direct.back().buffers;
+    preservation_case(equal_size, first_table, buffers, false);
+    for (const auto& event : direct) direct_case(equal_size, event, buffers);
+
+    const std::string label = "equal staged ";
+    {
+        M matrix(2, 3);
+        for (size_t r = 0; r < 2; ++r)
+            for (size_t c = 0; c < 3; ++c) matrix[r][c].value = sentinel(r, c);
+        auto* rows = &matrix[0];
+        auto* first = &matrix[0][0];
+        auto* second = &matrix[1][0];
+        Value::reset();
+        Value::fail_buffer = Value::fail_constructor = Value::fail_assignment = 1;
+        bool completed = true;
+        int tables, balance;
+        {
+            TableProbe probe(1);
+            try {
+                staged_resize(matrix, 2, 3);
+            } catch (const std::bad_alloc&) {
+                completed = false;
+            } catch (const Fault&) {
+                completed = false;
+            }
+            tables = probe.attempts;
+            balance = probe.balance;
+        }
+        check(completed, label + "no_exception");
+        check(tables == 0 && balance == 0, label + "no_table_operations");
+        check(Value::attempts == 0 && Value::buffers == 2, label + "no_buffer_operations");
+        check(Value::constructors == 0 && Value::assignments == 0 && Value::live == 6,
+              label + "no_default_construction_or_assignment");
+        Value::reset();
+        const bool intact = has_shape(matrix, 2, 3);
+        check(intact && has_values(matrix), label + "shape_capacities_and_values");
+        check(intact && &matrix[0] == rows, label + "original_row_array");
+        check(intact && &matrix[0][0] == first && &matrix[1][0] == second,
+              label + "original_element_storage");
+
+        // A short last row must defeat a metadata-only fast path.
+        if (intact) matrix[1].resize(2);
+        check(intact && matrix.rows() == 2 && matrix.cols() == 3 && matrix[1].size() == 2,
+              label + "short_row_precondition");
+        if (intact) staged_resize(matrix, 2, 3);
+        const bool restored = intact && has_shape(matrix, 2, 3);
+        check(restored, label + "short_row_restored");
+        bool values = restored;
+        for (size_t r = 0; restored && r < 2; ++r)
+            for (size_t c = 0; c < 3; ++c)
+                values = values && matrix[r][c].value == (r == 1 && c == 2 ? 0 : sentinel(r, c));
+        check(values, label + "short_row_prefix_and_default");
+    }
+    check(Value::buffers == 0 && Value::live == 0, label + "final_balance");
+}
+
 void exercise(Target target) {
     const auto direct = schedule(target, false);
     const auto staged = schedule(target, true);
@@ -320,6 +396,7 @@ void exercise(Target target) {
 int main() {
     exercise(growth);
     exercise(shrink);
+    exercise_equal_size();
     check(Value::live==0,"all_cases_destroyed");
     std::cout<<"RESULT passed="<<passed<<" failed="<<failed<<'\n';return failed?1:0;
 }
