@@ -14,8 +14,8 @@ python3 characterization/matrix-resize-failure-v1/run.py --output /absolute/evid
 The runner verifies all pinned input hashes, then builds separate Neuro C++17
 and Bitmap C++20 executables in GCC Debug, Release with NDEBUG, and ASan+UBSan.
 Checks remain active in Release. Sanitizer findings stop the affected run.
-Each Neuro execution requires 1544 checks and each Bitmap execution requires
-2388, for 11796 checks across six executions.
+Each Neuro execution requires 1616 checks and each Bitmap execution requires
+2488, for 12312 checks across six executions.
 Exact commands, compiler/platform, exit codes and complete logs are saved.
 
 ## Direct legacy growth
@@ -161,11 +161,38 @@ and defaulting only the missing element.
 Each pin adds 18 direct table checks and 11 adapter checks per build.
 Bitmap adds another 14 direct faults with 19 checks each.
 
+## Empty targets from a populated 2x3 matrix
+
+The proposed adapter delegates empty requests directly to each pin. Staging
+a full copy would add failure sites just to discard every element. The two
+legacy resize contracts differ even though both end with zero elements.
+
+| Requested shape | Neuro result | Bitmap result | Bitmap table allocations |
+| --- | --- | --- | ---: |
+| 0x0 | 0x0 | 0x0 | 0 |
+| 0x3 | 0x0 | 0x3 | 0 |
+| 2x0 | 0x0 | 2x0 | 1 |
+| 3x0 | 0x0 | 3x0 | 1 |
+
+Neuro releases the original table without allocating. Bitmap retains the
+requested row count as capacity. With positive rows, it allocates the
+replacement table before moving either row, even when adding an empty third
+row. Injecting `std::bad_alloc` there must preserve the table, both buffers,
+all capacities and six values. The next attempt must succeed.
+
+Direct and adapted calls keep the first buffer allocation, default
+construction and assignment armed to throw. None may run. Successful clears
+must destroy every original element and buffer, leaving only the required
+row metadata. Regrowing with the native resize must produce six default
+values. The fixture never indexes an empty row. Each build adds nine checks
+per shape and path, plus seven per Bitmap table fault, for 72 additional
+Neuro checks and 100 additional Bitmap checks.
+
 ## Limits
 
-Scope covers these three targets and a throw-before-mutation Value, with no OpenMP
+Scope covers these targets and a throw-before-mutation Value, with no OpenMP
 execution. It does not qualify actual Pixel, general memory exhaustion,
-zero matrix cases, arbitrary element side effects,
+initially empty matrices under fault injection, arbitrary element side effects,
 throwing destructors, Windows/MSVC,
 strict Neuro C++20, full characterization, extraction, a package version or
 consumer migration. Existing normal-storage and row-resize evidence retains its

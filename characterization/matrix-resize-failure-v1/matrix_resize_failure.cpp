@@ -220,12 +220,18 @@ void direct_case(Target target, const Event& event, int expected_buffers) {
     check(Value::live==0,label+" final_destructor_balance");
 }
 // Fixture-only candidate for the strong exception guarantee. The original
-// stays untouched until both potentially throwing operations have finished.
+// stays untouched until all potentially throwing operations have finished.
 void staged_resize(M& matrix, size_t rows, size_t cols) {
     static_assert(std::is_nothrow_move_assignable_v<M>);
+    // Neither pin needs to copy discarded elements. Let the pin choose
+    // the empty shape and allocate any required table before mutation.
+    if (!rows || !cols) {
+        matrix.resize(rows, cols);
+        return;
+    }
     // Matrix dimensions can outlive the contents of moved-out rows.
     // Skip staging only for an already rectangular, nonempty matrix.
-    if (rows && cols && matrix.rows() == rows && matrix.cols() == cols) {
+    if (matrix.rows() == rows && matrix.cols() == cols) {
         size_t r = 0;
         while (r < rows && matrix[r].size() == cols) ++r;
         if (r == rows) return;
@@ -380,6 +386,76 @@ void exercise_equal_size() {
     check(Value::buffers == 0 && Value::live == 0, label + "final_balance");
 }
 
+// Empty targets discard every element. Only Bitmap's positive row count
+// can require a table, and that allocation precedes all row moves.
+void empty_case(Target target, bool staged) {
+    const std::string label = std::string(target.label) + (staged ? "adapter " : "direct ");
+#ifdef NEURO
+    constexpr size_t rows = 0, cols = 0;
+#else
+    const size_t rows = target.rows, cols = target.cols;
+#endif
+    {
+        M matrix(2, 3);
+        for (size_t r = 0; r < 2; ++r)
+            for (size_t c = 0; c < 3; ++c) matrix[r][c].value = sentinel(r, c);
+
+        // Arm all element faults even on the successful path. An accidental
+        // staging copy must not silently add a new failure point.
+        auto attempt = [&](bool fail_table) {
+            Value::reset();
+            Value::fail_buffer = Value::fail_constructor = Value::fail_assignment = 1;
+            bool bad_alloc = false, element_fault = false;
+            int tables, balance;
+            {
+                TableProbe probe(fail_table ? 1 : 0);
+                try {
+                    if (staged) staged_resize(matrix, target.rows, target.cols);
+                    else matrix.resize(target.rows, target.cols);
+                } catch (const std::bad_alloc&) {
+                    bad_alloc = true;
+                } catch (const Fault&) {
+                    element_fault = true;
+                }
+                tables = probe.attempts;
+                balance = probe.balance;
+            }
+            const auto phase = label + (fail_table ? "fault " : "clear ");
+            check(!element_fault && bad_alloc == fail_table, phase + "exception");
+            check(tables == (rows ? 1 : 0), phase + "table_attempts");
+            check(balance == (fail_table || rows ? 0 : -1), phase + "table_balance");
+            check(Value::attempts == 0 && Value::constructors == 0 && Value::assignments == 0,
+                  phase + "no_element_operations");
+            Value::reset();
+        };
+
+        if (rows) {
+            auto* table = &matrix[0];
+            auto* first = &matrix[0][0];
+            auto* second = &matrix[1][0];
+            attempt(true);
+            const bool intact = has_shape(matrix, 2, 3);
+            check(intact && has_values(matrix), label + "fault_shape_capacities_and_values");
+            check(intact && &matrix[0] == table && &matrix[0][0] == first && &matrix[1][0] == second,
+                  label + "fault_original_storage");
+            check(Value::live == 6 && Value::buffers == 2, label + "fault_lifetime");
+        }
+        attempt(false);
+        const bool empty = has_shape(matrix, rows, cols);
+        check(empty, label + "empty_shape_and_capacities");
+        check(Value::live == 0 && Value::buffers == 0, label + "discarded_all_elements");
+
+        if (empty) matrix.resize(2, 3);
+        bool defaults = empty && has_shape(matrix, 2, 3);
+        for (size_t r = 0; defaults && r < 2; ++r)
+            for (size_t c = 0; c < 3; ++c)
+                defaults = defaults && matrix[r][c].value == 0;
+        check(defaults, label + "regrowth_all_defaults");
+        check(Value::live == 6 && Value::buffers == 2, label + "regrowth_lifetime");
+    }
+    check(Value::live == 0 && Value::buffers == 0, label + "final_balance");
+}
+
 void exercise(Target target) {
     const auto direct = schedule(target, false);
     const auto staged = schedule(target, true);
@@ -397,6 +473,11 @@ int main() {
     exercise(growth);
     exercise(shrink);
     exercise_equal_size();
+    for (Target target : {Target{0, 0, "0x0 "}, Target{0, 3, "0x3 "},
+                          Target{2, 0, "2x0 "}, Target{3, 0, "3x0 "}}) {
+        empty_case(target, false);
+        empty_case(target, true);
+    }
     check(Value::live==0,"all_cases_destroyed");
     std::cout<<"RESULT passed="<<passed<<" failed="<<failed<<'\n';return failed?1:0;
 }

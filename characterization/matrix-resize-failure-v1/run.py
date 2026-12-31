@@ -33,9 +33,13 @@ for owner,std,header in [('neuro','c++17','src/math/matrix.h'),('bitmap','c++20'
 shrink_checks = 5 * 19 + 19 * 15 + 3 * 18
 # Equal dimensions cover one direct table fault, the staged no-op and
 # short-row control. Only Bitmap rebuilds the rows (14 direct faults).
-common = shrink_checks + 18 + 11 + 1
+# Four empty shapes, direct and adapted. Bitmap also has a table
+# failure before clearing each positive-row target on both paths.
+empty_checks = 4 * 2 * 9
+empty_table_checks = 2 * 2 * 7
+common = shrink_checks + 18 + 11 + empty_checks + 1
 expected = {'neuro': 24 * 19 + 38 * 15 + 3 * 18 + common,
-            'bitmap': (41 + 14) * 19 + 55 * 15 + 3 * 18 + common}
+            'bitmap': (41 + 14) * 19 + 55 * 15 + 3 * 18 + common + empty_table_checks}
 summary=dict(sources=sources,results=results,expected_groups_per_execution=expected,expected_executions=6)
 (out/'results.json').write_text(json.dumps(summary,indent=2)+'\n')
 bad=any(r['exit_code']!=0 or ('passed' in r and (r['passed']!=expected[r['label'].split('-')[0]] or r['failed']!=0)) for r in results)
