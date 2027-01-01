@@ -14,8 +14,8 @@ python3 characterization/matrix-resize-failure-v1/run.py --output /absolute/evid
 The runner verifies all pinned input hashes, then builds separate Neuro C++17
 and Bitmap C++20 executables in GCC Debug, Release with NDEBUG, and ASan+UBSan.
 Checks remain active in Release. Sanitizer findings stop the affected run.
-Each Neuro execution requires 1616 checks and each Bitmap execution requires
-2488, for 12312 checks across six executions.
+Each Neuro execution requires 1844 checks and each Bitmap execution requires
+2716, for 13680 checks across six executions.
 Exact commands, compiler/platform, exit codes and complete logs are saved.
 
 ## Direct legacy growth
@@ -188,11 +188,35 @@ values. The fixture never indexes an empty row. Each build adds nine checks
 per shape and path, plus seven per Bitmap table fault, for 72 additional
 Neuro checks and 100 additional Bitmap checks.
 
+## Growing from two zero-width rows
+
+A 2x0 matrix receives two explicitly constructed `MatrixRow<Value>(0)`
+rows before growing to 2x3. This distinction matters for Neuro. The matrix
+constructor alone leaves both rows default constructed, but the explicit row
+constructor allocates a zero-length array. Bitmap keeps null storage in both
+cases. The fixture reads the pointers returned by the row iterators without
+dereferencing them. Neither source has live elements.
+
+Both paths keep the original row table, dimensions and capacities after
+every fault. In direct Neuro growth, an allocation or constructor failure
+in the first row releases its empty buffer. Failure in the second row releases
+both. A table allocation failure precedes either move and retains both buffers.
+The staged path preserves both original addresses throughout failure, at the
+cost of a second table allocation. Bitmap has no empty buffers to lose.
+A zero element count alone cannot establish storage preservation.
+
+Each path tests two row allocations and six default constructions. Direct
+growth also tests one table allocation and staging tests two. All 19 cases
+require an exact exception, operation counts, cleanup and a successful retry
+with two buffers, six default values and no assignments. Each case adds
+12 checks per pin and build. Whether empty buffer identity must survive
+failure in a shared API still needs independent review.
+
 ## Limits
 
 Scope covers these targets and a throw-before-mutation Value, with no OpenMP
 execution. It does not qualify actual Pixel, general memory exhaustion,
-initially empty matrices under fault injection, arbitrary element side effects,
+other empty starting shapes under fault injection, arbitrary element side effects,
 throwing destructors, Windows/MSVC,
 strict Neuro C++20, full characterization, extraction, a package version or
 consumer migration. Existing normal-storage and row-resize evidence retains its

@@ -37,7 +37,10 @@ shrink_checks = 5 * 19 + 19 * 15 + 3 * 18
 # failure before clearing each positive-row target on both paths.
 empty_checks = 4 * 2 * 9
 empty_table_checks = 2 * 2 * 7
-common = shrink_checks + 18 + 11 + empty_checks + 1
+# Growing two zero-width rows hits three table sites across both paths,
+# plus two buffer allocations and six constructors on each path.
+zero_width_checks = (3 + 2 * (2 + 6)) * 12
+common = zero_width_checks + shrink_checks + 18 + 11 + empty_checks + 1
 expected = {'neuro': 24 * 19 + 38 * 15 + 3 * 18 + common,
             'bitmap': (41 + 14) * 19 + 55 * 15 + 3 * 18 + common + empty_table_checks}
 summary=dict(sources=sources,results=results,expected_groups_per_execution=expected,expected_executions=6)

@@ -71,7 +71,7 @@ void check(bool ok,const std::string& s) {
 }
 using M=Matrix::Matrix<Value>;
 int sentinel(size_t r,size_t c) { return int(17+31*r+7*c); }
-// All cases start at 2x3. The operation schedules are independent of the pins.
+// The scheduled populated cases start at 2x3. The operation schedules are independent of the pins.
 struct Target {
     size_t rows, cols;
     const char* label;
@@ -386,6 +386,14 @@ void exercise_equal_size() {
     check(Value::buffers == 0 && Value::live == 0, label + "final_balance");
 }
 
+bool default_2x3(M& matrix) {
+    if (!has_shape(matrix, 2, 3)) return false;
+    for (size_t r = 0; r < 2; ++r)
+        for (size_t c = 0; c < 3; ++c)
+            if (matrix[r][c].value != 0) return false;
+    return true;
+}
+
 // Empty targets discard every element. Only Bitmap's positive row count
 // can require a table, and that allocation precedes all row moves.
 void empty_case(Target target, bool staged) {
@@ -446,14 +454,90 @@ void empty_case(Target target, bool staged) {
         check(Value::live == 0 && Value::buffers == 0, label + "discarded_all_elements");
 
         if (empty) matrix.resize(2, 3);
-        bool defaults = empty && has_shape(matrix, 2, 3);
-        for (size_t r = 0; defaults && r < 2; ++r)
-            for (size_t c = 0; c < 3; ++c)
-                defaults = defaults && matrix[r][c].value == 0;
+        const bool defaults = empty && default_2x3(matrix);
         check(defaults, label + "regrowth_all_defaults");
         check(Value::live == 6 && Value::buffers == 2, label + "regrowth_lifetime");
     }
     check(Value::live == 0 && Value::buffers == 0, label + "final_balance");
+}
+
+// Explicit zero-length rows can own storage even though no Value is live.
+void zero_width_case(const Event& event, bool staged) {
+    const auto label = std::string("2x0 to 2x3 ") + (staged ? "staged " : "direct ") + event.label();
+    {
+        M matrix(2, 0);
+        for (size_t r = 0; r < 2; ++r) matrix[r] = Matrix::MatrixRow<Value>(0);
+        auto* table = &matrix[0];
+        // Inspect the iterator pointers without dereferencing an empty row.
+        auto buffer = [&](size_t r) { return matrix[r].begin().operator->(); };
+        auto* first = buffer(0);
+        auto* second = buffer(1);
+#ifdef NEURO
+        constexpr int original = 2;
+#else
+        constexpr int original = 0;
+#endif
+        check(has_shape(matrix, 2, 0) && Value::live == 0 && Value::buffers == original &&
+              (first != nullptr) == (original != 0) && (second != nullptr) == (original != 0),
+              label + " starting_storage");
+
+        auto resize = [&] {
+            if (staged) staged_resize(matrix, 2, 3);
+            else matrix.resize(2, 3);
+        };
+        const int tables = staged ? 2 : 1;
+        bool exact;
+        int attempts, balance;
+        {
+            TableProbe probe(event.table);
+            exact = event.inject(resize);
+            attempts = probe.attempts;
+            balance = probe.balance;
+        }
+        check(exact, label + " exact_exception");
+        check(Value::attempts == event.buffers && Value::constructors == event.ctors &&
+              Value::assignments == 0, label + " operation_counts");
+        check(attempts == (event.table ? event.table : tables) && balance == 0,
+              label + " table_unwind");
+        Value::reset();
+
+        const bool intact = has_shape(matrix, 2, 0) && &matrix[0] == table;
+        check(intact, label + " original_table_and_shape");
+        // Direct Neuro moves each row before its buffer allocation. Never
+        // compare a saved pointer once its allocation has been released.
+        const int moved = (staged || event.op == Op::table) ? 0 : event.row + 1;
+        const int retained = original ? original - moved : 0;
+        check(intact && Value::buffers == retained &&
+              buffer(0) == (moved >= 1 ? nullptr : first) &&
+              buffer(1) == (moved >= 2 ? nullptr : second), label + " surviving_storage");
+        check(Value::live == 0 && Value::buffers == retained, label + " fault_lifetime");
+
+        {
+            TableProbe probe(0);
+            if (intact) resize();
+            attempts = probe.attempts;
+            balance = probe.balance;
+        }
+        check(attempts == tables && balance == 0, label + " retry_tables");
+        check(Value::attempts == 2 && Value::constructors == 6 && Value::assignments == 0,
+              label + " retry_operation_counts");
+        const bool defaults = intact && default_2x3(matrix);
+        check(defaults, label + " retry_shape_and_defaults");
+        check(Value::live == 6 && Value::buffers == 2, label + " retry_lifetime");
+    }
+    check(Value::live == 0 && Value::buffers == 0, label + " final_balance");
+}
+
+void exercise_zero_width() {
+    for (bool staged : {false, true}) {
+        zero_width_case({Op::table, -1, 0, 0, 0, 1}, staged);
+        if (staged) zero_width_case({Op::table, -1, 0, 0, 0, 2}, true);
+        for (int row = 0; row < 2; ++row) {
+            zero_width_case({Op::buffer, row, row + 1, 3 * row, 0}, staged);
+            for (int i = 1; i <= 3; ++i)
+                zero_width_case({Op::constructor, row, row + 1, 3 * row + i, 0}, staged);
+        }
+    }
 }
 
 void exercise(Target target) {
@@ -473,6 +557,7 @@ int main() {
     exercise(growth);
     exercise(shrink);
     exercise_equal_size();
+    exercise_zero_width();
     for (Target target : {Target{0, 0, "0x0 "}, Target{0, 3, "0x3 "},
                           Target{2, 0, "2x0 "}, Target{3, 0, "3x0 "}}) {
         empty_case(target, false);
